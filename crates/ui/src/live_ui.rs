@@ -770,6 +770,7 @@ pub(super) fn create_mode_with_auto_detect(
     events: Receiver<Event>,
     cancelled: Arc<AtomicBool>,
     auto_detect: Receiver<DetectionEvent>,
+    demo: bool,
 ) -> Result<(AppWindow, slint::Timer), slint::PlatformError> {
     let (archive, archive_events) = ArchiveBrowser::spawn(cache_directory(), false);
     create_mode_inner(
@@ -777,7 +778,7 @@ pub(super) fn create_mode_with_auto_detect(
         events,
         cancelled,
         ModeOptions {
-            demo: false,
+            demo,
             archive,
             archive_events,
             auto_detect: AutoDetector::from_receiver(auto_detect),

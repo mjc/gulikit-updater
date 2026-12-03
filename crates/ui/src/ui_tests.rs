@@ -1449,6 +1449,7 @@ fn desktop_auto_detects_plugged_in_controller_and_handles_disconnect() {
         events_rx,
         Arc::new(AtomicBool::new(false)),
         detect_rx,
+        false,
     )
     .unwrap();
     layout(&ui);
@@ -1503,6 +1504,7 @@ fn desktop_auto_verifies_when_restarted_controller_reappears() {
         events_rx,
         Arc::new(AtomicBool::new(false)),
         detect_rx,
+        true,
     )
     .unwrap();
     layout(&ui);
@@ -1522,6 +1524,7 @@ fn desktop_auto_verifies_when_restarted_controller_reappears() {
         .unwrap();
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
     click(&ui, "Local ZIP…");
+    click(&ui, "NS39 · Main 5.9");
     let _ = work.try_recv().unwrap();
     events_tx
         .send(Event::Package {
