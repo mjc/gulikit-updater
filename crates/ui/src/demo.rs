@@ -406,7 +406,6 @@ mod tests {
                 .run(work, &cancelled, &mut |event| app.accept(event))
                 .unwrap();
             app.accept(event);
-            app.confirm_same_controller(true);
             let verification = app.primary().unwrap();
             let (_, prior) = device.attempt.as_mut().unwrap();
             match changed_field {

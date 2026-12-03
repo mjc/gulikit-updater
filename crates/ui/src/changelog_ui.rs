@@ -45,7 +45,23 @@ pub(super) fn bind(ui: &AppWindow) {
     let weak = ui.as_weak();
     ui.on_open_changelog(move || {
         if let Some(ui) = weak.upgrade() {
-            select_component(&ui, ui.get_state().bluetooth);
+            let state = ui.get_state();
+            let component = if state.bluetooth {
+                Component::Bluetooth
+            } else {
+                Component::Main
+            };
+            if state.connected
+                && changelog::compare(Model::Kk3Max, component, &state.installed, &state.target)
+                    .is_ok()
+            {
+                ui.set_changelog_bluetooth(state.bluetooth);
+                ui.set_changelog_from(state.installed);
+                ui.set_changelog_to(state.target);
+                compare(&ui);
+            } else {
+                select_component(&ui, state.bluetooth);
+            }
         }
     });
     let weak = ui.as_weak();

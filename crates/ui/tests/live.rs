@@ -80,7 +80,7 @@ fn downloaded_package_can_be_selected_without_a_controller_or_file_dialog() {
     let mut app = LiveApp::default();
     assert!(app.use_downloaded_package("cache/firmware.zip".into(), package()));
     assert_eq!(app.view().filename, "firmware.zip");
-    assert_eq!(app.view().page, Page::Ready);
+    assert_eq!(app.view().page, Page::Connect);
     assert!(!app.view().connected);
     assert!(!app.can_update());
     assert!(app.clear_selected_package());
@@ -305,7 +305,6 @@ fn pending_receipt_survives_record_replacement_and_failed_readback() {
     for failed_readback in [false, true] {
         let mut app = pending();
         if failed_readback {
-            app.confirm_same_controller(true);
             app.primary().unwrap();
             app.accept(Event::Verified(readback(8, "5.8")));
         }
@@ -334,7 +333,6 @@ fn pending_receipt_survives_record_replacement_and_failed_readback() {
 #[test]
 fn verified_receipt_allows_opening_the_next_record() {
     let mut app = pending();
-    app.confirm_same_controller(true);
     app.primary().unwrap();
     app.accept(Event::Verified(readback(8, "5.9")));
     assert_eq!(app.view().page, Page::Verified);
@@ -354,16 +352,14 @@ fn failed_record_selection_does_not_make_a_verified_receipt_pending_again() {
         Event::WorkerFailed("record worker stopped".into()),
     ] {
         let mut app = pending();
-        app.confirm_same_controller(true);
         app.primary().unwrap();
         app.accept(Event::Verified(readback(8, "5.9")));
         app.open_attempt().unwrap();
         app.accept(error);
-        assert_eq!(app.view().page, Page::Failed);
-        assert_eq!(app.view().target, "5.9");
+        assert_eq!(app.view().page, Page::Connect);
+        assert!(app.view().warning);
         assert!(app.view().can_open_attempt);
         assert!(app.view().can_switch_component);
-        assert_ne!(app.view().primary_label, "Back to verification");
         app.open_attempt().unwrap();
         app.accept(Event::Cancelled);
         app.select_component(Component::Bluetooth);
@@ -374,7 +370,6 @@ fn failed_record_selection_does_not_make_a_verified_receipt_pending_again() {
 #[test]
 fn cancelled_record_selection_preserves_verification_without_restoring_a_hold() {
     let mut app = pending();
-    app.confirm_same_controller(true);
     app.primary().unwrap();
     app.accept(Event::Verified(readback(8, "5.9")));
     app.open_attempt().unwrap();
@@ -388,7 +383,6 @@ fn cancelled_record_selection_preserves_verification_without_restoring_a_hold() 
 #[test]
 fn revoking_model_confirmation_does_not_make_a_verified_receipt_pending() {
     let mut app = pending();
-    app.confirm_same_controller(true);
     app.primary().unwrap();
     app.accept(Event::Verified(readback(8, "5.9")));
     app.confirm_model(false);
@@ -403,7 +397,6 @@ fn revoking_model_confirmation_does_not_make_a_verified_receipt_pending() {
 fn new_inspection_cannot_resurrect_a_verified_receipt_hold() {
     for failed in [false, true] {
         let mut app = pending();
-        app.confirm_same_controller(true);
         app.primary().unwrap();
         app.accept(Event::Verified(readback(8, "5.9")));
         app.connect().unwrap();
@@ -717,7 +710,8 @@ fn unknown_readback_and_revoked_confirmation_cannot_enable_an_update() {
     app.confirm_model(true);
     app.connect();
     app.accept(Event::Error("unknown installed version".into()));
-    assert_eq!(app.view().page, Page::Failed);
+    assert_eq!(app.view().page, Page::Connect);
+    assert!(app.view().warning);
     assert!(!app.can_update());
     let mut app = ready();
     app.confirm_model(false);
@@ -753,7 +747,6 @@ fn a_loaded_receipt_still_requires_fresh_observation_and_updates_the_display() {
 fn choosing_the_other_mode_waits_for_instructions_then_explicit_inspection() {
     for mut app in [ready(), {
         let mut app = pending();
-        app.confirm_same_controller(true);
         app.primary();
         app.accept(Event::Verified(readback(8, "5.9")));
         app
@@ -767,8 +760,8 @@ fn choosing_the_other_mode_waits_for_instructions_then_explicit_inspection() {
         assert!(!view.busy);
         assert!(!view.connected);
         assert!(!view.can_update);
-        assert_eq!(view.main_version, "Version unknown");
-        assert_eq!(view.bt_version, "Version unknown");
+        assert_eq!(view.main_version, "—");
+        assert_eq!(view.bt_version, "Not connected");
         assert!(view.filename.contains("No firmware"));
         assert!(matches!(
             app.primary(),
@@ -783,7 +776,6 @@ fn choosing_the_other_mode_waits_for_instructions_then_explicit_inspection() {
 #[test]
 fn verification_is_bound_to_the_release_in_the_original_desktop_receipt() {
     let mut app = pending();
-    app.confirm_same_controller(true);
     app.primary();
     let mut result = readback(8, "5.8");
     result.verification.as_mut().unwrap().expected_version = "5.8".into();
@@ -836,7 +828,6 @@ fn unknown_outcome_holds_native_reads_across_mode_changes_and_saved_records() {
         path: "earlier-attempt.jsonl".into(),
         prior,
     });
-    app.confirm_same_controller(true);
     assert!(!app.view().can_primary);
     assert!(
         app.primary().is_none(),
@@ -889,7 +880,6 @@ fn loaded_bluetooth_receipt_displays_its_release_before_and_after_readback() {
             prior,
         });
         assert_eq!(app.view().target, expected);
-        app.confirm_same_controller(true);
         app.primary().unwrap();
         let mut result = readback(8, expected);
         result.target.usb = Some(gulikit_platform::discovery::UsbIdentity::for_update_mode(
@@ -1008,8 +998,9 @@ fn cleanup_failure_allows_same_component_reinspection() {
     let mut read = inspection();
     read.cleanup_errors.push("remount failed".into());
     app.accept(Event::Inspected(read));
-    assert_eq!(app.view().page, Page::Failed);
-    assert_eq!(app.view().installed, "5.8");
+    assert_eq!(app.view().page, Page::Connect);
+    assert!(app.view().warning);
+    assert!(app.view().notice.contains("remount failed"));
     assert!(matches!(
         app.primary(),
         Some(Work::Inspect {
@@ -1031,7 +1022,7 @@ fn package_inspection_is_available_without_native_access_but_cannot_enable_write
         info: package(),
     });
     assert_eq!(app.view().filename, "official.zip");
-    assert_eq!(app.view().page, Page::Ready);
+    assert_eq!(app.view().page, Page::Connect);
     assert!(!app.can_update());
     assert!(app.start().is_none());
 }
@@ -1195,7 +1186,8 @@ fn auto_detect_handles_disconnect_selected_package_and_never_loops_or_bypasses_h
     let mut failing = LiveApp::default();
     failing.detect_controller(Some(main_device)).unwrap();
     failing.accept(Event::Error("Could not read GULI.TXT".into()));
-    assert_eq!(failing.view().page, Page::Failed);
+    assert_eq!(failing.view().page, Page::Connect);
+    assert!(failing.view().warning);
     assert!(failing.detect_controller(Some(main_device)).is_none());
     assert!(failing.detect_controller(None).is_none());
     assert!(failing.detect_controller(Some(main_device)).is_some());
@@ -1249,7 +1241,8 @@ fn auto_detect_verifies_fresh_restart_reports_mismatch_and_respects_holds() {
         restarted_main.attachment.generation,
         "5.8",
     )));
-    assert_eq!(waiting.view().page, Page::Failed);
+    assert_eq!(waiting.view().page, Page::Restart);
+    assert!(waiting.view().warning);
     assert!(waiting.view().notice.contains("5.8"));
     assert!(waiting.view().notice.contains("5.9"));
     assert!(waiting.detect_controller(Some(restarted_main)).is_none());
@@ -1274,11 +1267,12 @@ fn auto_detect_verifies_fresh_restart_reports_mismatch_and_respects_holds() {
     )));
     assert_eq!(waiting.view().page, Page::Verified);
 
-    // Dismissing an unverified receipt clears pending verification without bypassing recovery holds.
+    // Dismissing an unverified receipt returns cleanly to Connect without bypassing recovery holds.
     let mut dismissible = pending();
     assert!(dismissible.view().can_dismiss_verification);
     dismissible.dismiss_verification();
-    assert_eq!(dismissible.view().page, Page::Ready);
+    assert_eq!(dismissible.view().page, Page::Connect);
+    assert!(!dismissible.view().connected);
     assert!(!dismissible.view().can_dismiss_verification);
 
     // Uncertain recovery holds still block auto-detection and cannot be dismissed.
@@ -1312,15 +1306,10 @@ fn reinstall_opt_in_permits_one_same_version_repair_transfer_then_resets() {
     });
     assert!(!app.can_update());
     assert!(app.view().is_reinstall);
-    assert!(app.view().can_allow_reinstall);
+    assert!(app.view().can_reinstall);
     assert_eq!(app.view().primary_label, "Up to date");
 
-    app.set_allow_reinstall(true);
-    assert!(app.can_update());
-    assert!(app.view().allow_reinstall);
-    assert_eq!(app.view().primary_label, "Reinstall 5.9  →");
-
-    let work = app.start().unwrap();
+    let work = app.start_reinstall().unwrap();
     assert!(matches!(
         work,
         Work::Update {
@@ -1328,5 +1317,5 @@ fn reinstall_opt_in_permits_one_same_version_repair_transfer_then_resets() {
             ..
         }
     ));
-    assert!(!app.view().allow_reinstall);
+    assert_eq!(app.view().page, Page::Writing);
 }

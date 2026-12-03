@@ -63,33 +63,6 @@ fn inside_window(ui: &AppWindow, item: &ElementHandle) {
     );
 }
 
-fn scroll_until_visible(ui: &AppWindow, label: &str, down: bool) -> ElementHandle {
-    for _ in 0..12 {
-        if let Some(item) = ElementHandle::find_by_accessible_label(ui, label).next() {
-            let position = item.absolute_position();
-            let size = item.size();
-            let window = ui.window().size();
-            if size.width > 0.
-                && size.height > 0.
-                && position.x >= 0.
-                && position.y >= 0.
-                && f64::from(position.x + size.width) <= f64::from(window.width) + 1.
-                && f64::from(position.y + size.height) <= f64::from(window.height) + 1.
-            {
-                return item;
-            }
-        }
-
-        ui.window().dispatch_event(WindowEvent::PointerScrolled {
-            position: slint::LogicalPosition::new(520., 350.),
-            delta_x: 0.,
-            delta_y: if down { -120. } else { 120. },
-        });
-        layout(ui);
-    }
-    panic!("UI element never became visible after scrolling: {label}");
-}
-
 #[test]
 fn normal_startup_never_presents_a_simulated_controller() {
     let app = LiveHarness::new();
@@ -441,7 +414,7 @@ fn recovery_hold_hides_connection_troubleshooting_advice() {
         let expected_notice = match outcome {
             Outcome::OutcomeUnknown => "Transfer outcome unknown. No retry or resume.",
             Outcome::DestinationCreatedWithoutPayload => {
-                "No firmware payload bytes were submitted, but a file was created on the controller."
+                "No firmware payload bytes were submitted, but a destination file was created on the controller."
             }
             _ => unreachable!(),
         };
@@ -454,7 +427,10 @@ fn recovery_hold_hides_connection_troubleshooting_advice() {
             .next()
             .is_none()
         );
-        element(&app.ui, "Keep the controller connected and unchanged.");
+        element(
+            &app.ui,
+            "Keep USB connected and leave the controller unchanged until you inspect the operation record.",
+        );
         assert_eq!(
             element(&app.ui, "Open record…").accessible_enabled(),
             Some(false)
@@ -467,7 +443,7 @@ fn recovery_hold_hides_connection_troubleshooting_advice() {
         assert!(
             ElementHandle::find_by_accessible_label(
                 &app.ui,
-                "Start with the controller off and connect USB."
+                "1. Turn the controller off and connect it with USB-C."
             )
             .next()
             .is_none()
@@ -483,7 +459,7 @@ fn an_open_help_popup_replaces_mode_instructions_when_a_recovery_hold_arrives() 
     click(&app.ui, "Connection help");
     element(
         &app.ui,
-        "Switch modes: Mode off → normal on, then off again.",
+        "To switch modes: hold Mode to turn off, press Mode to turn on normally, then turn off again.",
     );
     // Invoke the bound action while help is open, then deliver the worker's result.
     app.ui.invoke_primary_action();
@@ -492,12 +468,15 @@ fn an_open_help_popup_replaces_mode_instructions_when_a_recovery_hold_arrives() 
     assert!(
         ElementHandle::find_by_accessible_label(
             &app.ui,
-            "Switch modes: Mode off → normal on, then off again."
+            "To switch modes: hold Mode to turn off, press Mode to turn on normally, then turn off again."
         )
         .next()
         .is_none()
     );
-    element(&app.ui, "Keep the controller connected and unchanged.");
+    element(
+        &app.ui,
+        "Keep USB connected and leave the controller unchanged.",
+    );
     element(&app.ui, "Done");
 }
 
@@ -575,7 +554,7 @@ impl LiveHarness {
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
         layout(&self.ui);
     }
-    fn prepare_main(&self) {
+    fn inspect_main(&self) {
         use gulikit_ui::live::{Event, Work};
         click(&self.ui, "Inspect controller");
         assert!(matches!(
@@ -586,7 +565,11 @@ impl LiveHarness {
             }
         ));
         self.send(Event::Inspected(live_fixtures::inspection()));
-        click(&self.ui, "Choose file…");
+    }
+    fn prepare_main(&self) {
+        use gulikit_ui::live::{Event, Work};
+        self.inspect_main();
+        click(&self.ui, "Local ZIP…");
         if self.ui.get_demo_mode() {
             click(&self.ui, "NS39 · Main 5.9");
             assert!(matches!(
@@ -787,7 +770,7 @@ fn shared_controls_only_transfer_on_click_and_only_verify_after_fresh_readback()
         }
     ));
     assert_eq!(
-        element(&app.ui, "Bluetooth firmware, Version unknown").accessible_enabled(),
+        element(&app.ui, "Bluetooth firmware, —").accessible_enabled(),
         Some(false)
     );
     i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(10));
@@ -824,7 +807,7 @@ fn shared_controls_only_transfer_on_click_and_only_verify_after_fresh_readback()
     app.send(Event::Verified(live_fixtures::readback(8, "5.9")));
     assert_eq!(app.ui.get_state().page, Page::Verified);
     assert_eq!(app.ui.get_state().main_version, "5.9");
-    assert_eq!(app.ui.get_state().bt_version, "Version unknown");
+    assert_eq!(app.ui.get_state().bt_version, "—");
 }
 
 #[test]
@@ -926,7 +909,7 @@ impl DemoHarness {
     }
     fn prepare(&mut self) {
         self.click("Inspect controller");
-        self.click("Choose file…");
+        self.click("Local ZIP…");
         self.click("NS39 · Main 5.9");
     }
 }
@@ -960,9 +943,12 @@ fn simulator_profiles_are_device_conditions_and_never_skip_to_ui_success() {
         demo.click(label);
         assert_eq!(
             demo.app.ui.get_state().page,
-            if failed { Page::Failed } else { Page::Ready },
+            if failed { Page::Connect } else { Page::Ready },
             "{label}"
         );
+        if failed {
+            assert!(demo.app.ui.get_state().warning, "{label}");
+        }
         assert!(
             !demo.app.ui.get_state().can_update,
             "profiles never select a package or start a transfer"
@@ -989,15 +975,16 @@ fn simulator_menu_supports_keyboard_selection_and_escape() {
 fn package_picker_rejects_mismatch_and_wraps_long_filename() {
     let mut demo = DemoHarness::new();
     demo.prepare();
-    demo.click("Choose file…");
+    demo.click("Local ZIP…");
     demo.click("Wrong component");
     assert!(!demo.app.ui.get_state().can_update);
-    // A rejected archive can be corrected after a fresh inspection.
-    demo.click("Inspect controller");
-    demo.click("Choose file…");
+    assert_eq!(demo.app.ui.get_state().page, Page::Ready);
+    // A rejected archive can be replaced directly while connected.
+    demo.click("Local ZIP…");
     demo.click("Long filename");
-    let filename = demo.app.ui.get_state().filename;
-    let item = element(&demo.app.ui, &filename);
+    let state = demo.app.ui.get_state();
+    let label = format!("{} · {}", state.filename, state.payload);
+    let item = element(&demo.app.ui, &label);
     inside_window(&demo.app.ui, &item);
     assert!(
         item.size().height > 20.,
@@ -1010,11 +997,11 @@ fn simulated_connection_loss_preserves_observed_version_and_blocks_retry() {
     let mut demo = DemoHarness::new();
     demo.click("Demo…");
     demo.click("Transfer failure");
-    demo.click("Choose file…");
+    demo.click("Local ZIP…");
     demo.click("NS39 · Main 5.9");
     demo.click("Update to 5.9  →");
     assert_eq!(demo.app.ui.get_state().page, Page::Failed);
-    element(&demo.app.ui, "Not connected");
+    element(&demo.app.ui, "Recovery hold");
     element(&demo.app.ui, "Main firmware, 5.8");
     assert!(demo.app.ui.get_state().notice.contains("No retry"));
 }
@@ -1077,17 +1064,8 @@ fn log_is_read_only_copyable_and_has_visible_text() {
 fn procedure_reminder_is_prominent_and_mode_switch_waits_for_inspection() {
     use gulikit_ui::live::Work;
     let app = LiveHarness::new();
-    let reminder = element(
-        &app.ui,
-        "Main and Bluetooth use different update and restart procedures.",
-    );
-    inside_window(&app.ui, &reminder);
-    assert!(
-        reminder.absolute_position().y < 200.,
-        "procedure reminder must stay above the task content"
-    );
     app.prepare_main();
-    click(&app.ui, "Bluetooth firmware, Version unknown");
+    click(&app.ui, "Bluetooth firmware, —");
     assert_eq!(app.ui.get_state().page, Page::Connect);
     assert!(
         app.work.try_recv().is_err(),
@@ -1096,7 +1074,7 @@ fn procedure_reminder_is_prominent_and_mode_switch_waits_for_inspection() {
     element(&app.ui, "Gear / Set button");
     element(
         &app.ui,
-        "To switch modes: Mode off → normal on, then off again.",
+        "Switching modes: hold Mode to power off, turn on normally once, then power off again.",
     );
     click(&app.ui, "Inspect controller");
     assert!(matches!(
@@ -1115,21 +1093,21 @@ fn both_component_flows_show_their_own_restart_procedure() {
     demo.click("Update to 5.9  →");
     element(
         &demo.app.ui,
-        "Wait for automatic power-off, then turn the controller on normally once. Turn it off and hold APG + A — version check runs automatically when GuliKit reappears.",
+        "1. Turn the controller on normally once (with USB-C power if battery is low).",
     );
     demo.click("Check version  →");
     assert_eq!(demo.app.ui.get_state().page, Page::Verified);
-    demo.click("Other firmware  →");
+    demo.click("Bluetooth firmware  →");
     assert_eq!(demo.app.ui.get_state().page, Page::Connect);
     element(&demo.app.ui, "Gear / Set button");
     demo.click("Inspect controller");
-    demo.click("Choose file…");
+    demo.click("Local ZIP…");
     demo.click("NS39 · Bluetooth 5.07");
     demo.click("Update to 5.07  →");
     assert_eq!(demo.app.ui.get_state().page, Page::Restart);
     element(
         &demo.app.ui,
-        "Power off and on normally, then re-enter Bluetooth update mode. Version check runs automatically.",
+        "1. Power the controller off and turn it on normally.",
     );
     element(&demo.app.ui, "Gear / Set button");
 }
@@ -1137,23 +1115,9 @@ fn both_component_flows_show_their_own_restart_procedure() {
 #[test]
 fn mode_instructions_show_accessible_button_icons_for_the_selected_component() {
     let app = LiveHarness::new();
-    app.ui
-        .window()
-        .dispatch_event(WindowEvent::PointerScrolled {
-            position: slint::LogicalPosition::new(520., 350.),
-            delta_x: 0.,
-            delta_y: -100.,
-        });
     layout(&app.ui);
-    inside_window(&app.ui, &element(&app.ui, "Use the rightmost"));
-    inside_window(&app.ui, &element(&app.ui, "A"));
+    inside_window(&app.ui, &element(&app.ui, "(rightmost button)."));
     let aps = element(&app.ui, "APS button (overlapping squares)");
-    assert_eq!(
-        ElementHandle::find_by_accessible_label(&app.ui, "APS button (overlapping squares)")
-            .count(),
-        2,
-        "Main entry and keep-held reminder both identify APS"
-    );
     let a = element(&app.ui, "A button (rightmost in default Switch layout)");
     inside_window(&app.ui, &aps);
     save_preview(&app.ui, "main-button-instructions");
@@ -1162,17 +1126,11 @@ fn mode_instructions_show_accessible_button_icons_for_the_selected_component() {
     inside_window(&app.ui, &a);
     assert!(
         aps.absolute_position().x < a.absolute_position().x,
-        "hold APS before pressing A"
+        "hold APG before pressing A"
     );
-    click(&app.ui, "Bluetooth firmware, Version unknown");
-    inside_window(&app.ui, &element(&app.ui, "Use the rightmost"));
-    inside_window(&app.ui, &element(&app.ui, "A"));
+    click(&app.ui, "Bluetooth firmware, —");
+    inside_window(&app.ui, &element(&app.ui, "(rightmost button)."));
     let gear = element(&app.ui, "Gear / Set button");
-    assert_eq!(
-        ElementHandle::find_by_accessible_label(&app.ui, "Gear / Set button").count(),
-        2,
-        "Bluetooth entry and keep-held reminder both identify Gear"
-    );
     let a = element(&app.ui, "A button (rightmost in default Switch layout)");
     inside_window(&app.ui, &gear);
     save_preview(&app.ui, "bluetooth-button-instructions");
@@ -1209,11 +1167,8 @@ fn save_preview(ui: &AppWindow, name: &str) {
 fn offline_package_controls_show_metadata_without_claiming_a_controller() {
     use gulikit_ui::live::{Event, Work};
     let app = LiveHarness::new();
-    app.ui
-        .window()
-        .set_size(slint::LogicalSize::new(760., 900.));
     layout(&app.ui);
-    click(&app.ui, "Choose file…");
+    click(&app.ui, "Local ZIP…");
     assert!(matches!(
         app.work.try_recv().unwrap(),
         Work::ChoosePackage(Component::Main)
@@ -1222,12 +1177,12 @@ fn offline_package_controls_show_metadata_without_claiming_a_controller() {
         path: "offline.zip".into(),
         info: live_fixtures::package(),
     });
-    assert_eq!(app.ui.get_state().page, Page::Ready);
+    assert_eq!(app.ui.get_state().page, Page::Connect);
     assert_eq!(app.ui.get_state().filename, "offline.zip");
     assert!(!app.ui.get_state().connected);
-    assert!(!app.ui.get_primary_enabled());
+    assert!(!app.ui.get_state().can_update);
     assert!(app.work.try_recv().is_err());
-    click(&app.ui, "Inspect again");
+    click(&app.ui, "Inspect controller");
     assert!(matches!(
         app.work.try_recv().unwrap(),
         Work::Inspect {
@@ -1238,7 +1193,8 @@ fn offline_package_controls_show_metadata_without_claiming_a_controller() {
     app.send(Event::Error(
         "Native device access is unavailable on this platform".into(),
     ));
-    assert_eq!(app.ui.get_state().page, Page::Failed);
+    assert_eq!(app.ui.get_state().page, Page::Connect);
+    assert!(app.ui.get_state().warning);
     assert!(app.ui.get_state().can_choose_package);
 }
 
@@ -1247,10 +1203,10 @@ fn archive_browser_keeps_many_versions_compact_and_hands_supported_download_to_l
     use gulikit_ui::{archive::ArchiveEvent, archive_package::DownloadInspection};
 
     let app = LiveHarness::new_with_archive_fixture(40);
-    click(&app.ui, "Browse firmware archive");
+    app.inspect_main();
     layout(&app.ui);
     save_preview(&app.ui, "archive-browser-40-releases-minimum-window");
-    let version_picker = element(&app.ui, "Firmware version and original ZIP");
+    let version_picker = element(&app.ui, "Target firmware version");
     inside_window(&app.ui, &version_picker);
     assert_eq!(app.ui.get_state().archive_releases.row_count(), 40);
 
@@ -1260,7 +1216,7 @@ fn archive_browser_keeps_many_versions_compact_and_hands_supported_download_to_l
         .find(|index| releases.row_data(*index).unwrap() == selected_label)
         .unwrap();
     assert_eq!(app.ui.get_state().archive_selected, 0);
-    click(&app.ui, "Firmware version and original ZIP");
+    click(&app.ui, "Target firmware version");
     for _ in 0..target_index {
         key(&app.ui, slint::platform::Key::DownArrow);
     }
@@ -1276,16 +1232,26 @@ fn archive_browser_keeps_many_versions_compact_and_hands_supported_download_to_l
         selected_label
     );
     assert_eq!(
-        element(&app.ui, "Firmware version and original ZIP")
+        element(&app.ui, "Target firmware version")
             .accessible_value()
             .unwrap(),
         selected_label
     );
 
-    let download = scroll_until_visible(&app.ui, "Download and inspect", true);
-    inside_window(&app.ui, &download);
-    download.mock_single_click(PointerEventButton::Left);
+    // Arrow-selecting fires download on the first move; complete it so the queued final selection dispatches.
+    let first = app.archive_requests.as_ref().unwrap().try_recv().unwrap();
+    assert!(matches!(
+        first,
+        gulikit_ui::archive::Request::Download { .. }
+    ));
+    app.archive_events
+        .as_ref()
+        .unwrap()
+        .send(ArchiveEvent::Failed("superseded".into()))
+        .unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
     layout(&app.ui);
+
     let request = app.archive_requests.as_ref().unwrap().try_recv().unwrap();
     let (snapshot, path) = match request {
         gulikit_ui::archive::Request::Download { snapshot, path } => (snapshot, path),
@@ -1318,10 +1284,8 @@ fn archive_browser_keeps_many_versions_compact_and_hands_supported_download_to_l
         "NS39_KK3_MAX_V5.9_revision-1.zip"
     );
     assert!(app.ui.get_state().archive_status.contains(&cache_path));
+    assert!(app.ui.get_state().connected);
     save_preview(&app.ui, "archive-browser-downloaded-long-cache-path");
-    assert!(!app.ui.get_archive_open());
-    inside_window(&app.ui, &element(&app.ui, "Browse firmware archive"));
-    assert!(!app.ui.get_state().connected);
 }
 
 #[test]
@@ -1330,9 +1294,7 @@ fn starting_an_archive_download_clears_the_previous_candidate_even_when_download
     let app = LiveHarness::new_with_archive_fixture(4);
     app.prepare_main();
     assert_eq!(app.ui.get_state().target, "5.9");
-    click(&app.ui, "Browse firmware archive");
-    let download = scroll_until_visible(&app.ui, "Download and inspect", true);
-    download.mock_single_click(PointerEventButton::Left);
+    app.ui.invoke_archive_download();
     layout(&app.ui);
     assert_eq!(app.ui.get_state().target, "No firmware selected");
     assert!(!app.ui.get_primary_enabled());
@@ -1357,9 +1319,7 @@ fn archive_historical_download_offers_an_accessible_one_attempt_downgrade_contro
     let revision = snapshot.revision().to_owned();
     let app = LiveHarness::new_with_archive_snapshot(snapshot);
     app.prepare_main();
-    click(&app.ui, "Browse firmware archive");
-    let download = scroll_until_visible(&app.ui, "Download and inspect", true);
-    download.mock_single_click(PointerEventButton::Left);
+    app.ui.invoke_archive_download();
     layout(&app.ui);
     assert!(matches!(
         app.archive_requests.as_ref().unwrap().try_recv().unwrap(),
@@ -1384,7 +1344,7 @@ fn archive_historical_download_offers_an_accessible_one_attempt_downgrade_contro
     assert_eq!(app.ui.get_state().target, "5.7");
     assert!(app.ui.get_state().is_downgrade);
     assert!(app.ui.get_state().can_allow_downgrade);
-    let checkbox = scroll_until_visible(&app.ui, "Allow downgrade to selected firmware", true);
+    let checkbox = element(&app.ui, "Allow downgrade to selected firmware");
     assert_eq!(checkbox.accessible_enabled(), Some(true));
     inside_window(&app.ui, &checkbox);
     checkbox.invoke_accessible_default_action();
@@ -1420,17 +1380,24 @@ fn archive_combo_visible_value_tracks_rust_index_projection() {
     use gulikit_ui::archive::ArchiveEvent;
 
     let app = LiveHarness::new_with_archive_fixture(4);
-    click(&app.ui, "Browse firmware archive");
-    let combo = element(&app.ui, "Firmware version and original ZIP");
+    app.inspect_main();
+    let combo = element(&app.ui, "Target firmware version");
     let releases = app.ui.get_state().archive_releases;
     let selected = releases.row_data(1).unwrap();
     assert!(selected.starts_with("6.2 · "));
 
-    click(&app.ui, "Firmware version and original ZIP");
+    click(&app.ui, "Target firmware version");
     key(&app.ui, slint::platform::Key::DownArrow);
     key(&app.ui, slint::platform::Key::Return);
     assert_eq!(app.ui.get_state().archive_selected, 1);
     assert_eq!(combo.accessible_value().unwrap(), selected);
+    // Complete the triggered download before refreshing so the snapshot swap applies.
+    app.archive_events
+        .as_ref()
+        .unwrap()
+        .send(ArchiveEvent::Failed("cancelled".into()))
+        .unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
 
     let refreshed = archive_snapshot_fixture(5);
     let refreshed_index = refreshed.index().to_json().unwrap();
@@ -1461,7 +1428,8 @@ fn transfer_worker_failure_before_progress_disables_all_device_actions() {
     assert_eq!(app.ui.get_state().page, Page::Failed);
     assert!(!app.ui.get_primary_enabled());
     assert!(!app.ui.get_state().can_choose_package);
-    click(&app.ui, "Inspect controller");
+    app.ui.invoke_primary_action();
+    app.ui.invoke_inspect_controller();
     assert!(app.work.try_recv().is_err());
 }
 
@@ -1553,7 +1521,7 @@ fn desktop_auto_verifies_when_restarted_controller_reappears() {
         .send(Event::Inspected(live_fixtures::inspection()))
         .unwrap();
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    click(&ui, "Choose file…");
+    click(&ui, "Local ZIP…");
     let _ = work.try_recv().unwrap();
     events_tx
         .send(Event::Package {

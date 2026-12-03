@@ -37,6 +37,7 @@ impl DetectionEvent {
 struct AutoDetector {
     events: Option<Receiver<DetectionEvent>>,
     allowed: Arc<AtomicBool>,
+    force_rescan: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
     stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     #[cfg(target_os = "macos")]
@@ -48,6 +49,7 @@ impl AutoDetector {
         Self {
             events: None,
             allowed: Arc::new(AtomicBool::new(false)),
+            force_rescan: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "macos")]
             stop: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
             #[cfg(target_os = "macos")]
@@ -60,6 +62,7 @@ impl AutoDetector {
         Self {
             events: Some(events),
             allowed: Arc::new(AtomicBool::new(true)),
+            force_rescan: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "macos")]
             stop: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
             #[cfg(target_os = "macos")]
@@ -71,16 +74,19 @@ impl AutoDetector {
     fn spawn_native() -> Self {
         let (sender, receiver) = std::sync::mpsc::channel();
         let allowed = Arc::new(AtomicBool::new(true));
+        let force_rescan = Arc::new(AtomicBool::new(false));
         let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let thread_allowed = allowed.clone();
+        let thread_rescan = force_rescan.clone();
         let thread_stop = stop.clone();
         let handle = std::thread::Builder::new()
             .name("gulikit-usb-detect".into())
-            .spawn(move || watch_macos_usb(&sender, &thread_allowed, &thread_stop))
+            .spawn(move || watch_macos_usb(&sender, &thread_allowed, &thread_rescan, &thread_stop))
             .ok();
         Self {
             events: handle.as_ref().map(|_| receiver),
             allowed,
+            force_rescan,
             stop,
             handle,
         }
@@ -88,6 +94,10 @@ impl AutoDetector {
 
     fn set_allowed(&self, allowed: bool) {
         self.allowed.store(allowed, Ordering::Release);
+    }
+
+    fn rescan(&self) {
+        self.force_rescan.store(true, Ordering::Release);
     }
 
     fn try_recv(&self) -> Option<DetectionEvent> {
@@ -113,6 +123,7 @@ impl Drop for AutoDetector {
 fn watch_macos_usb(
     sender: &Sender<DetectionEvent>,
     allowed: &AtomicBool,
+    force_rescan: &AtomicBool,
     stop: &(std::sync::Mutex<bool>, std::sync::Condvar),
 ) {
     use gulikit_platform::discovery::AutoDetectSnapshot;
@@ -125,7 +136,8 @@ fn watch_macos_usb(
 
     loop {
         if allowed.load(Ordering::Acquire) {
-            if !was_allowed {
+            let rescan = force_rescan.swap(false, Ordering::AcqRel);
+            if !was_allowed || rescan {
                 was_allowed = true;
                 last_epoch = None;
                 last_sent = None;
@@ -219,12 +231,8 @@ impl Driver {
         self.auto_detect.set_allowed(self.app.can_auto_detect());
     }
 
-    fn maybe_auto_select_latest(&mut self, archive_open: bool) -> bool {
-        if !self.auto_select_latest
-            || archive_open
-            || self.archive.is_busy()
-            || self.app.has_selected_package()
-        {
+    fn maybe_auto_select_latest(&mut self) -> bool {
+        if !self.auto_select_latest || self.archive.is_busy() || self.app.has_selected_package() {
             return false;
         }
         let view = self.app.view();
@@ -331,11 +339,15 @@ impl Driver {
                 }
                 Ok(DownloadInspection::ArchivedOnly) => {
                     self.app.clear_selected_package();
+                    let message = "This historical archive release is cached for reference and is not yet supported for flashing.";
+                    self.app.set_selection_notice(message, true);
                     self.archive.set_status(format!("Verified archive cached at {}. This historical version is not yet supported by the updater.", path.display()));
                 }
-                Err(error) => self
-                    .archive
-                    .set_status(format!("Archive download could not be inspected: {error}")),
+                Err(error) => {
+                    let message = format!("Archive download could not be inspected: {error}");
+                    self.app.set_selection_notice(&message, true);
+                    self.archive.set_status(message);
+                }
             }
         }
         (changed, selected_supported)
@@ -357,16 +369,15 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
         "Bluetooth firmware"
     };
     let status = if v.busy && v.page != ModelPage::Writing {
-        "Reading / selecting…"
+        "Working…"
     } else {
         match v.page {
             ModelPage::Connect => "Waiting for controller",
-            ModelPage::Ready if v.connected => "Controller inspected",
-            ModelPage::Ready => "Package inspected · controller not inspected",
+            ModelPage::Ready => "Controller connected",
             ModelPage::Writing => "Writing firmware",
-            ModelPage::Restart => "Verification pending",
+            ModelPage::Restart => "Waiting for restart",
             ModelPage::Verified => "Version verified",
-            ModelPage::Failed => "Operation stopped",
+            ModelPage::Failed => "Recovery hold",
         }
     };
     // Reuse Slint's shared string storage for unchanged fields during progress updates.
@@ -397,8 +408,10 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
     state.can_update = can_update;
     state.is_downgrade = v.is_downgrade;
     state.can_allow_downgrade = v.can_allow_downgrade && !archive.is_busy();
-    state.can_allow_reinstall = v.can_allow_reinstall && !archive.is_busy();
-    state.can_choose_package = v.can_choose_package && !archive.is_busy();
+    state.is_reinstall = v.is_reinstall;
+    state.can_reinstall =
+        v.can_reinstall && !archive.is_busy() && (ui.get_demo_mode() || NATIVE_UPDATE_SUPPORTED);
+    state.can_choose_package = v.can_choose_package;
     state.can_open_attempt =
         v.can_open_attempt && (ui.get_demo_mode() || cfg!(target_os = "macos"));
     state.can_switch_component = v.can_switch_component && !archive.is_busy();
@@ -407,7 +420,7 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
     state.busy = v.busy;
     state.connected = v.connected;
     state.identity_known = v.confirmed && v.connected;
-    state.warning = !can_update && v.page != ModelPage::Verified && v.primary_label != "Up to date";
+    state.warning = v.warning || (v.can_update && !ui.get_demo_mode() && !NATIVE_UPDATE_SUPPORTED);
     let notice = if v.can_update && !ui.get_demo_mode() && !NATIVE_UPDATE_SUPPORTED {
         NATIVE_UPDATE_UNAVAILABLE
     } else {
@@ -416,7 +429,6 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
     update_text(&mut state.notice, notice);
     state.error = state.notice.clone();
     ui.set_allow_downgrade(v.allow_downgrade);
-    ui.set_allow_reinstall(v.allow_reinstall);
     update_text(&mut state.status, status);
     update_log(&mut state.log, v.log);
     present_archive(&mut state, &archive.view());
@@ -517,6 +529,7 @@ fn bind_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
                 app.dismiss_verification();
                 None
             });
+            driver.borrow().auto_detect.rescan();
         });
     }
     {
@@ -531,12 +544,13 @@ fn bind_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
     }
     {
         let (weak, driver) = (ui.as_weak(), driver.clone());
-        ui.on_set_allow_reinstall(move |allow| {
-            let mut driver = driver.borrow_mut();
-            driver.app.set_allow_reinstall(allow);
-            if let Some(ui) = weak.upgrade() {
-                present(&ui, &driver.app, &driver.archive);
-            }
+        ui.on_reinstall_action(move || {
+            act(&weak, &driver, |app| {
+                if !demo && !NATIVE_UPDATE_SUPPORTED {
+                    return None;
+                }
+                app.start_reinstall()
+            });
         });
     }
     {
@@ -573,6 +587,7 @@ fn bind_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
             };
             if driver.app.view().component == selected_component {
                 if driver.archive.set_component(selected_component) {
+                    driver.auto_selected_key = None;
                     driver.app.clear_selected_package();
                 }
                 if let Some(ui) = weak.upgrade() {
@@ -612,6 +627,11 @@ fn bind_archive_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>) {
             let mut driver = driver.borrow_mut();
             if driver.app.view().can_choose_package && driver.archive.select_label(label.as_str()) {
                 driver.app.clear_selected_package();
+                driver.auto_selected_key = driver
+                    .archive
+                    .selected_record()
+                    .map(|record| (driver.app.view().component, record.path().to_owned()));
+                driver.archive.download();
             }
             if let Some(ui) = weak.upgrade() {
                 present(&ui, &driver.app, &driver.archive);
@@ -814,12 +834,9 @@ fn create_mode_inner(
             };
             let mut driver = driver.borrow_mut();
             let op_changed = driver.receive_events(&events);
-            let (archive_changed, close_archive) = driver.receive_archive_events(&archive_events);
-            if close_archive {
-                ui.set_archive_open(false);
-            }
+            let (archive_changed, _) = driver.receive_archive_events(&archive_events);
             let detected_changed = driver.receive_auto_detect();
-            let suggested_changed = driver.maybe_auto_select_latest(ui.get_archive_open());
+            let suggested_changed = driver.maybe_auto_select_latest();
             if op_changed || archive_changed || detected_changed || suggested_changed {
                 present(&ui, &driver.app, &driver.archive);
                 driver.sync_auto_detect_gate();

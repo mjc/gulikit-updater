@@ -83,11 +83,13 @@ fn simulated_conditions_obey_the_same_refusal_and_verification_policy() {
             .unwrap();
         app.accept(event);
         if app.view().page == Page::Restart {
-            app.confirm_same_controller(true);
             let work = app.primary().unwrap();
             app.accept(device.run(work, &cancelled, &mut |_| {}).unwrap());
+            assert_eq!(app.view().page, Page::Restart);
+            assert!(app.view().warning);
+        } else {
+            assert_eq!(app.view().page, Page::Failed);
         }
-        assert_eq!(app.view().page, Page::Failed);
         assert_eq!(app.view().installed, "5.8");
         assert!(!app.can_update());
     }

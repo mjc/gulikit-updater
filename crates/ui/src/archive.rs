@@ -63,6 +63,7 @@ pub struct ArchiveBrowser {
     snapshot: Option<ArchiveSnapshot>,
     records: Vec<ReleaseRecord>,
     selected_path: Option<String>,
+    pending_download: Option<String>,
     status: String,
     busy: bool,
     refreshing: bool,
@@ -97,6 +98,7 @@ impl ArchiveBrowser {
                 snapshot: None,
                 records: Vec::new(),
                 selected_path: None,
+                pending_download: None,
                 status: if enabled {
                     "Loading firmware archive…"
                 } else {
@@ -125,6 +127,7 @@ impl ArchiveBrowser {
             snapshot: Some(snapshot),
             records: Vec::new(),
             selected_path: None,
+            pending_download: None,
             status: "Cached archive snapshot loaded.".into(),
             busy: false,
             refreshing: false,
@@ -162,12 +165,22 @@ impl ArchiveBrowser {
                 Ok(event @ ArchiveEvent::Downloaded { .. }) => {
                     self.busy = false;
                     downloaded.push(event);
+                    if self.pending_download.take().as_deref() == self.selected_path.as_deref()
+                        && self.selected_path.is_some()
+                    {
+                        self.download();
+                    }
                     changed = true;
                 }
                 Ok(ArchiveEvent::Failed(error)) => {
                     self.busy = false;
                     self.refreshing = false;
                     self.status = format!("Archive operation failed. {error}");
+                    if self.pending_download.take().as_deref() == self.selected_path.as_deref()
+                        && self.selected_path.is_some()
+                    {
+                        self.download();
+                    }
                     changed = true;
                 }
                 Err(TryRecvError::Empty) => return (changed, downloaded),
@@ -247,9 +260,6 @@ impl ArchiveBrowser {
     }
 
     pub fn select(&mut self, index: i32) -> bool {
-        if self.busy {
-            return false;
-        }
         let Ok(index) = usize::try_from(index) else {
             return false;
         };
@@ -285,12 +295,14 @@ impl ArchiveBrowser {
     }
 
     pub fn download(&mut self) {
-        if self.busy {
-            return;
-        }
         let Some(path) = self.selected_path.clone() else {
             return;
         };
+        if self.busy {
+            self.pending_download = Some(path);
+            return;
+        }
+        self.pending_download = None;
         let Some(snapshot) = self.snapshot.clone() else {
             self.status = "No archive snapshot is available. Refresh first.".into();
             return;
