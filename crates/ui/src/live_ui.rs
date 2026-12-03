@@ -20,6 +20,13 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "macos", test)),
+    expect(
+        dead_code,
+        reason = "Only the macOS native watcher and tests currently emit passive USB detection events."
+    )
+)]
 pub(super) enum DetectionEvent {
     Attached(DetectedController),
     Detached,
