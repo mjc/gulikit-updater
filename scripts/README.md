@@ -2,8 +2,9 @@
 
 The manual **Distribution builds** GitHub Actions workflow builds the desktop app
 and CLI from the selected revision. It produces separate macOS Apple Silicon,
-macOS Intel and Windows x64 ZIPs with SHA-256 files. It does not publish a release
-or create a tag. Use the ZIP inside the downloaded Actions artifact.
+macOS Intel and Windows x64 ZIPs, plus a Linux x86_64 `.tar.gz`, each with a
+SHA-256 file. It does not publish a release or create a tag. Use the archive
+inside the downloaded Actions artifact.
 The macOS package requires macOS 12 or later, matching the native adapter's
 existing IOKit API use.
 
@@ -97,6 +98,37 @@ publisher**. Where permitted, **More info → Run anyway** continues to the app.
 Smart App Control and organization policies can block unsigned apps entirely;
 packaging cannot guarantee a bypass. See [Microsoft's SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation).
 Extract the whole ZIP before launching `gulikit-ui.exe`.
+
+Linux builds link dynamically against system libraries including `fontconfig`
+(`libfontconfig1-dev` on Debian and Ubuntu):
+
+```sh
+cargo build --release --workspace --bins --locked
+bash scripts/package_linux.sh --binaries target/release --arch "$(uname -m)"
+```
+
+The Linux packaging script verifies ELF headers and target architecture with
+`readelf` or `file`, checks `ldd` output for missing (`not found`) libraries
+and rejects `/nix/store` runtime dependencies when packaging outside Nix,
+stages `gulikit-ui`, `gulikit-updater`,
+`contrib/linux/70-gulikit-updater.rules`, `contrib/linux/gulikit-updater.desktop`
+and `README.txt` into `gulikit-updater-<version>-linux-<arch>/`, writes the
+`.tar.gz` and `.tar.gz.sha256` files, verifies the checksum and runs `--help`
+on both extracted binaries.
+
+`contrib/linux/70-gulikit-updater.rules` grants least-privilege `uaccess`
+permissions to the active local desktop session for GuliKit NS39 Main update
+mode (`34d3:1100`) and Bluetooth update mode (`8087:1024`), without world-writable
+modes or root execution:
+
+```sh
+sudo install -Dm644 contrib/linux/70-gulikit-updater.rules /etc/udev/rules.d/70-gulikit-updater.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+`contrib/linux/gulikit-updater.desktop` provides a FreeDesktop application entry
+for `gulikit-ui`. Native Linux USB update execution is not enabled yet; offline
+package inspection and `gulikit-ui --demo` work without controller access.
 
 CI launch checks do not reproduce a browser download's quarantine or Windows
 Mark of the Web. Final acceptance still requires downloading the exact ZIP on a

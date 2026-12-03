@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GuliKit Updater
+Comment=Inspect and update GuliKit NS39 controller firmware
+Exec=gulikit-ui
+Terminal=false
+Categories=Utility;HardwareSettings;
+StartupWMClass=gulikit-ui

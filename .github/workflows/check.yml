@@ -58,6 +58,20 @@ jobs:
         run: target/debug/gulikit-dist smoke --binaries target/release --arch "$(uname -m)"
         env:
           DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+      - name: Build Linux release executables
+        if: runner.os == 'Linux'
+        run: cargo build --release --workspace --bins --locked
+      - name: Smoke-test extracted Linux package
+        if: runner.os == 'Linux'
+        run: bash scripts/package_linux.sh --binaries target/release --arch "$(uname -m)"
+      - name: Retain the checked Linux package
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x86_64
+          path: artifacts/distribution/*
+          if-no-files-found: error
+          retention-days: 14
       - name: Build Windows release with the static runtime
         if: runner.os == 'Windows'
         run: cargo build --release --workspace --bins --locked --target x86_64-pc-windows-msvc
