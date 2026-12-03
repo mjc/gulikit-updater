@@ -384,21 +384,28 @@ impl Session {
     // Quiescing storage can remove its logical mount. Still require all physical
     // candidates, the selected ancestor and live watcher, never a cached mount path.
     fn completion_observation(&self) -> Result<CompletionObservation, String> {
+        self.main_completion_observation()
+            .map(|observed| observed.observation)
+    }
+    fn main_completion_observation(&self) -> Result<crate::completion::MainObservation, String> {
         self.lock.check()?;
         let snapshot = discover_bound(self.target.ancestor)?;
         let (events, arrivals) = self.watch.changes();
-        Ok(CompletionObservation {
-            selected_present: snapshot
-                .candidates
-                .iter()
-                .any(|candidate| candidate.ancestor == self.target.ancestor),
-            other_candidate_present: snapshot
-                .candidates
-                .iter()
-                .any(|candidate| candidate.ancestor != self.target.ancestor),
-            discovery_complete: snapshot.incomplete.is_empty(),
-            usb_events: events,
-            usb_arrivals: arrivals,
+        Ok(crate::completion::MainObservation {
+            observation: CompletionObservation {
+                selected_present: snapshot
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.ancestor == self.target.ancestor),
+                other_candidate_present: snapshot
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.ancestor != self.target.ancestor),
+                discovery_complete: snapshot.incomplete.is_empty(),
+                usb_events: events,
+                usb_arrivals: arrivals,
+            },
+            incomplete: snapshot.incomplete,
         })
     }
     fn check_transport(&self) -> Result<(), String> {
@@ -504,29 +511,30 @@ impl MainPort for MainSession {
     fn close(&mut self) -> Result<(), String> {
         self.volume.close()
     }
-    // No separate qualified volume-flush API is claimed. File sync_all precedes checked close.
+    // Release the open directory handle before waiting for automatic power-off so
+    // our process does not hold the removable mount busy during detach.
     fn volume_flush(&mut self) -> Result<(), String> {
-        Ok(())
+        self.volume.release_root()
     }
     fn wait_for_completion(&mut self, cancelled: &mut dyn FnMut() -> bool) -> Result<bool, String> {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(120) {
-            if cancelled() {
-                return Err(
-                    "Cancelled while awaiting Main completion after firmware submission".into(),
-                );
-            }
-            match self.session.completion_observation()?.decision() {
-                CompletionDecision::ExpectedDetach => return Ok(true),
-                CompletionDecision::Invalidated => return Err("Unexpected topology change or incomplete discovery while awaiting Main completion".into()),
-                CompletionDecision::Pending => {}
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        self.session
-            .completion_observation()?
-            .at_deadline()
-            .map_err(str::to_owned)
+        crate::completion::wait_for_main_detach(
+            || {
+                if cancelled() {
+                    return Err(
+                        "Cancelled while awaiting Main completion after firmware submission".into(),
+                    );
+                }
+                self.session.main_completion_observation()
+            },
+            || {
+                if start.elapsed() >= Duration::from_secs(120) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                true
+            },
+        )
     }
     fn finish(&mut self) -> Result<(), String> {
         self.volume.close()

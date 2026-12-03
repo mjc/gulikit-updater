@@ -87,9 +87,9 @@ component Notice inherits Rectangle {
     in property <bool> warning;
     background: root.warning ? #f4ebdc : #edf2e6;
     border-radius: 6px;
-    min-height: 46px;
+    min-height: 38px;
     HorizontalLayout {
-        padding: 13px; spacing: 10px;
+        padding: 10px; spacing: 10px;
         Text { text: root.warning ? "!" : "ⓘ"; color: root.warning ? #875c22 : #5e7449; font-size: 15px; horizontal-stretch: 0; }
         Label { text: root.text; color: root.warning ? #7f5b26 : #536842; vertical-alignment: center; }
     }
@@ -210,20 +210,20 @@ export component AppWindow inherits Window {
             Rectangle {
                 background: #fbfcf8;
                 VerticalLayout {
-                    padding: 30px; spacing: 18px;
+                    padding: 20px; spacing: 12px;
                     procedure-reminder := Notice {
                         warning: true;
                         text: "Main and Bluetooth use different update and restart procedures.";
                         accessible-role: text; accessible-label: self.text;
                         vertical-stretch: 0;
                     }
-                    Text { text: root.screen-title; font-size: 28px; font-weight: 600; color: #24382f; wrap: word-wrap; vertical-stretch: 0; accessible-role: text; accessible-live-region: polite; }
+                    Text { text: root.screen-title; font-size: 24px; font-weight: 600; color: #24382f; wrap: word-wrap; vertical-stretch: 0; accessible-role: text; accessible-live-region: polite; }
                     ScrollView {
                         min-height: 0px; vertical-stretch: 1;
                         content-width: self.width;
                         horizontal-scrollbar-policy: always-off;
                         VerticalLayout {
-                            spacing: 20px; alignment: start;
+                            spacing: 12px; alignment: start;
                     if !root.demo-mode && (root.state.page == Page.connect || root.state.page == Page.ready): Rectangle {
                         background: #fffefa; border-width: 1px; border-color: #d9e1d3; border-radius: 8px;
                         VerticalLayout {
@@ -296,20 +296,20 @@ export component AppWindow inherits Window {
                         ActionButton { text: "Choose file…"; quiet: true; enabled: root.state.can-choose-package; clicked => { if root.demo-mode { files.show(); } else { root.choose-file(); } } }
                     }
                     if root.state.page == Page.ready: VerticalLayout {
-                        spacing: 16px;
+                        spacing: 10px;
                         Rectangle {
                             background: #fffefa; border-width: 1px; border-color: #d9e1d3; border-radius: 8px;
                             VerticalLayout {
                                 spacing: 0px;
                                 HorizontalLayout {
-                                    padding: 22px;
-                                    VerticalLayout { spacing: 8px; Label { text: "INSTALLED"; font-size: 10px; } Text { text: root.state.installed; color: #293e2d; font-size: 32px; font-weight: 500; } }
-                                    Text { text: "→"; color: #8d9b80; font-size: 23px; horizontal-alignment: center; vertical-alignment: center; }
-                                    VerticalLayout { spacing: 8px; Label { text: "SELECTED"; font-size: 10px; horizontal-alignment: right; } Text { text: root.state.target; color: #416c37; font-size: 32px; font-weight: 500; horizontal-alignment: right; } }
+                                    padding: 14px;
+                                    VerticalLayout { spacing: 4px; Label { text: "INSTALLED"; font-size: 10px; } Text { text: root.state.installed; color: #293e2d; font-size: 26px; font-weight: 500; } }
+                                    Text { text: "→"; color: #8d9b80; font-size: 20px; horizontal-alignment: center; vertical-alignment: center; }
+                                    VerticalLayout { spacing: 4px; Label { text: "SELECTED"; font-size: 10px; horizontal-alignment: right; } Text { text: root.state.target; color: #416c37; font-size: 26px; font-weight: 500; horizontal-alignment: right; } }
                                 }
                                 Rectangle { height: 1px; background: #e0e6d9; }
-                                HorizontalLayout { padding: 17px; spacing: 10px;
-                                    Text { text: "▤"; font-size: 19px; color: #718464; horizontal-stretch: 0; vertical-alignment: center; }
+                                HorizontalLayout { padding: 10px; spacing: 10px;
+                                    Text { text: "▤"; font-size: 16px; color: #718464; horizontal-stretch: 0; vertical-alignment: center; }
                                     Label { text: root.state.filename; font-size: 12px; wrap: char-wrap; min-width: 0px; }
                                 }
                             }
@@ -329,8 +329,11 @@ export component AppWindow inherits Window {
                             }
                             Label { text: "This permits one update to a version older than the installed firmware."; font-size: 11px; }
                         }
-                        ActionButton { text: (root.details-open ? "▾ " : "▸ ") + "Package details"; quiet: true; clicked => { root.details-open = !root.details-open; } }
-                        ActionButton { text: "Inspect again"; quiet: true; enabled: !root.state.busy; clicked => { root.inspect-controller(); } }
+                        HorizontalLayout {
+                            spacing: 10px; alignment: start;
+                            ActionButton { text: (root.details-open ? "▾ " : "▸ ") + "Package details"; quiet: true; clicked => { root.details-open = !root.details-open; } }
+                            ActionButton { text: "Inspect again"; quiet: true; enabled: !root.state.busy; clicked => { root.inspect-controller(); } }
+                        }
                         if root.details-open: Label { text: (root.demo-mode ? "Sample package · not read from disk" : "Reviewed release · not a publisher signature") + "\nPayload: " + root.state.payload + "\nSHA-256: " + root.state.digest; font-size: 12px; wrap: char-wrap; }
                     }
                     if root.state.page == Page.writing: VerticalLayout {

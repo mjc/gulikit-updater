@@ -163,15 +163,57 @@ pub fn inspect_selected_package(path: &Path, component: Component) -> Result<Eve
     })
 }
 
-fn record_path(initial_directory: Option<&Path>) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new()
-        .set_title("Save a new host operation record")
-        .add_filter("Operation record", &["jsonl"])
-        .set_file_name("gulikit-attempt.jsonl");
-    if let Some(directory) = initial_directory {
-        dialog = dialog.set_directory(directory);
+fn default_records_directory(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    let directory = if let Some(path) = explicit {
+        path.to_owned()
+    } else if let Some(path) = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        path.join("gulikit-updater/records")
+    } else {
+        #[cfg(target_os = "macos")]
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .map(|home| home.join("Library/Application Support/gulikit-updater/records"));
+        #[cfg(target_os = "windows")]
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .map(|dir| dir.join("GuliKit/updater/records"));
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .map(|home| home.join(".local/share/gulikit-updater/records"));
+        base.ok_or_else(|| "Could not resolve a host directory for operation records.".to_owned())?
+    };
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("Could not create operation records directory: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
     }
-    dialog.save_file()
+    Ok(directory)
+}
+
+fn auto_record_path(initial_directory: Option<&Path>, kind: &str) -> Result<PathBuf, String> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let directory = default_records_directory(initial_directory)?;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis());
+    let pid = std::process::id();
+    for _ in 0..100 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = directory.join(format!("gulikit-{kind}-{millis}-{pid}-{seq}.jsonl"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err("Could not allocate a unique host operation record path.".into())
 }
 
 fn run_native(
@@ -186,7 +228,7 @@ fn run_native(
     }
     match work {
         Work::ChoosePackage(component) => choose_package(component, cancelled),
-        Work::OpenAttempt => open_attempt(),
+        Work::OpenAttempt => open_attempt(record_directory),
         Work::Inspect {
             component,
             confirmed: _,
@@ -225,7 +267,7 @@ fn run_native(
                 },
                 cancelled,
                 emit,
-                || record_path(record_directory),
+                || auto_record_path(record_directory, "attempt").map(Some),
                 perform,
             )
         }
@@ -283,14 +325,14 @@ fn update_selected(
     selection: SelectedUpdate,
     cancelled: &AtomicBool,
     emit: &mut dyn FnMut(Event),
-    choose_record: impl FnOnce() -> Option<PathBuf>,
+    choose_record: impl FnOnce() -> Result<Option<PathBuf>, String>,
     perform: impl FnOnce(Request, &AtomicBool, &mut dyn FnMut(Event)) -> Result<Reply, String>,
 ) -> Result<Event, String> {
     if cancelled.load(Ordering::Acquire) {
         return Ok(Event::Cancelled);
     }
     let package = prepare_selected_update(&selection)?;
-    let Some(record) = choose_record() else {
+    let Some(record) = choose_record()? else {
         return Ok(Event::Cancelled);
     };
     if cancelled.load(Ordering::Acquire) {
@@ -335,15 +377,17 @@ fn choose_package(component: Component, cancelled: &AtomicBool) -> Result<Event,
     inspect_selected_package(&path, component)
 }
 
-fn open_attempt() -> Result<Event, String> {
+fn open_attempt(record_directory: Option<&Path>) -> Result<Event, String> {
     if !cfg!(target_os = "macos") {
         return Err("Native verification currently supports macOS only.".into());
     }
-    let Some(path) = rfd::FileDialog::new()
+    let mut dialog = rfd::FileDialog::new()
         .set_title("Open an update record for fresh verification")
-        .add_filter("Operation record", &["jsonl"])
-        .pick_file()
-    else {
+        .add_filter("Operation record", &["jsonl"]);
+    if let Ok(directory) = default_records_directory(record_directory) {
+        dialog = dialog.set_directory(directory);
+    }
+    let Some(path) = dialog.pick_file() else {
         return Ok(Event::Cancelled);
     };
     #[cfg(unix)]
@@ -367,9 +411,7 @@ fn verify(
     record_directory: Option<&Path>,
     perform: &mut impl FnMut(Request, &AtomicBool, &mut dyn FnMut(Event)) -> Result<Reply, String>,
 ) -> Result<Event, String> {
-    let Some(record) = record_path(record_directory) else {
-        return Ok(Event::Cancelled);
-    };
+    let record = auto_record_path(record_directory, "verify")?;
     if cancelled.load(Ordering::Acquire) {
         return Ok(Event::Cancelled);
     }
@@ -481,7 +523,7 @@ mod tests {
                 selected,
                 &AtomicBool::new(false),
                 &mut |value| observed.push(value),
-                || Some(record.clone()),
+                || Ok(Some(record.clone())),
                 |request, _, emit| {
                     let Request::Update {
                         archive: actual_archive,
@@ -549,7 +591,7 @@ mod tests {
             original(Component::Main),
             &AtomicBool::new(false),
             &mut |_| panic!("no progress"),
-            || None,
+            || Ok(None),
             |_, _, _| panic!("no device"),
         )
         .unwrap();
@@ -561,11 +603,23 @@ mod tests {
             &mut |_| panic!("no progress"),
             || {
                 cancelled.store(true, Ordering::Release);
-                Some("unused.jsonl".into())
+                Ok(Some("unused.jsonl".into()))
             },
             |_, _, _| panic!("no device"),
         )
         .unwrap();
         assert!(matches!(event, Event::Cancelled));
+    }
+
+    #[test]
+    fn auto_record_path_allocates_distinct_jsonl_paths_inside_host_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = auto_record_path(Some(directory.path()), "attempt").unwrap();
+        let second = auto_record_path(Some(directory.path()), "verify").unwrap();
+        assert_eq!(first.parent(), Some(directory.path()));
+        assert_eq!(second.parent(), Some(directory.path()));
+        assert_ne!(first, second);
+        assert_eq!(first.extension().and_then(|e| e.to_str()), Some("jsonl"));
+        assert_eq!(second.extension().and_then(|e| e.to_str()), Some("jsonl"));
     }
 }

@@ -12,13 +12,18 @@ use std::{
 };
 
 pub struct Volume {
-    root: File,
+    root: Option<File>,
     path: PathBuf,
     device: u64,
     inode: u64,
     destination: Option<File>,
 }
 impl Volume {
+    fn root(&self) -> Result<&File, String> {
+        self.root
+            .as_ref()
+            .ok_or_else(|| "Selected volume root was already released".into())
+    }
     /// Bind an opened directory to the OS device number of its selected filesystem.
     ///
     /// # Errors
@@ -46,7 +51,7 @@ impl Volume {
         );
         let metadata = root.metadata().map_err(|e| e.to_string())?;
         let volume = Self {
-            root,
+            root: Some(root),
             path: path.to_owned(),
             device: metadata.dev(),
             inode: metadata.ino(),
@@ -60,6 +65,7 @@ impl Volume {
     ///
     /// Returns an error if the selected path no longer identifies the held directory and filesystem.
     pub fn check_root(&self) -> Result<(), String> {
+        let _ = self.root()?;
         let metadata = std::fs::symlink_metadata(&self.path).map_err(|e| e.to_string())?;
         if !metadata.is_dir() || metadata.dev() != self.device || metadata.ino() != self.inode {
             return Err("Selected volume root changed; rediscovery is required".into());
@@ -74,7 +80,7 @@ impl Volume {
         self.check_root()?;
         let file = File::from(
             openat(
-                &self.root,
+                self.root()?,
                 "GULI.TXT",
                 OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
                 Mode::empty(),
@@ -109,7 +115,7 @@ impl Volume {
         }
         self.destination = Some(File::from(
             openat(
-                &self.root,
+                self.root()?,
                 member,
                 OFlag::O_WRONLY
                     | OFlag::O_CREAT
@@ -153,6 +159,18 @@ impl Volume {
     pub fn close(&mut self) -> Result<(), String> {
         if let Some(file) = self.destination.take() {
             nix::unistd::close(file).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    /// Release the held volume root directory once the destination file is closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if closing the destination or root directory fails.
+    pub fn release_root(&mut self) -> Result<(), String> {
+        self.close()?;
+        if let Some(root) = self.root.take() {
+            nix::unistd::close(root).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
