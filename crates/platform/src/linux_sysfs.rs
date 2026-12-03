@@ -688,7 +688,9 @@ fn parse_hex_u8(raw: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::{AutoDetectSnapshot, DetectedAttachment};
+    use crate::discovery::AutoDetectSnapshot;
+    #[cfg(unix)]
+    use crate::discovery::DetectedAttachment;
 
     fn write_attr(dir: &Path, name: &str, value: &str) {
         fs::create_dir_all(dir).unwrap();
@@ -726,6 +728,7 @@ mod tests {
         dev
     }
 
+    #[cfg(unix)]
     fn add_bot_interface(device_dir: &Path, iface_name: &str) -> PathBuf {
         let iface = device_dir.join(iface_name);
         write_attr(&iface, "bInterfaceClass", "08");
@@ -734,6 +737,7 @@ mod tests {
         iface
     }
 
+    #[cfg(unix)]
     fn add_scsi_lun(
         parent: &Path,
         host: &str,
@@ -782,6 +786,9 @@ proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
         assert_eq!(unescape_proc_mount_field("plain\\134040"), "plain\\040");
     }
 
+    // Synthetic Linux sysfs directory names (`1-2:1.0`, `target0:0:0`, `0:0:0:0`)
+    // contain colons, which are invalid path characters on Windows NTFS.
+    #[cfg(unix)]
     #[test]
     fn single_main_device_with_rw_and_escaped_mount_is_ready_and_selectable() {
         for mount_line in [
@@ -854,6 +861,7 @@ proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn main_device_before_mount_settles_reports_mounting_main() {
         let tmp = tempfile::tempdir().unwrap();
@@ -890,6 +898,7 @@ proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
         assert!(snapshot.select(false, Component::Main).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn single_bluetooth_device_without_disks_is_ready() {
         let tmp = tempfile::tempdir().unwrap();
@@ -939,6 +948,7 @@ proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
         assert!(snapshot.select(false, Component::Bluetooth).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn two_simultaneous_update_devices_are_ambiguous_and_refused() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1005,6 +1015,7 @@ proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
         assert!(err_bt.contains("More than one device"), "{err_bt}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_only_mount_sets_disk_writable_false() {
         let tmp = tempfile::tempdir().unwrap();
