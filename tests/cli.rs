@@ -96,7 +96,9 @@ fn update_requires_physical_confirmation_and_rejects_bad_package_before_io() {
 
 #[test]
 fn native_commands_describe_assisted_identity_and_restart_association() {
-    for command in ["devices", "probe", "update", "verify"] {
+    for command in [
+        "devices", "identify", "catalog", "probe", "update", "verify",
+    ] {
         Command::new(assert_cmd::cargo::cargo_bin!("gulikit-updater"))
             .args([command, "--help"])
             .assert()

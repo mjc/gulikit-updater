@@ -1,6 +1,9 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use gulikit_core::{
-    identity::{CatalogEntry, DeviceCatalog, FlashSupport, ProductCategory},
+    identity::{
+        CatalogEntry, DeviceCatalog, DeviceIdentification, FlashSupport, IdentificationReport,
+        ProductCategory,
+    },
     package::{Component, Model, catalog},
 };
 use gulikit_platform::inspect_package;
@@ -77,6 +80,11 @@ enum Command {
         /// Filter to one product category.
         #[arg(long, value_enum)]
         category: Option<CatalogCategory>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Optional read-only scan of connected USB devices and update-mode entry steps.
+    Identify {
         #[arg(long)]
         json: bool,
     },
@@ -201,6 +209,7 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitC
             category,
             json,
         } => write_catalog(product.as_deref(), category, json, out, err),
+        Command::Identify { json } => run_identify(json, out, err),
         Command::Changelog {
             model,
             component,
@@ -343,6 +352,134 @@ fn write_catalog_entry(out: &mut impl Write, entry: &CatalogEntry) -> io::Result
             "  {}: {}",
             component.component, component.entry_instructions
         )?;
+    }
+    Ok(())
+}
+
+fn run_identify(json: bool, out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitCode> {
+    match collect_host_usb_observations() {
+        Ok(observations) => {
+            let report = gulikit_platform::discovery::identify_gulikit_devices(&observations);
+            write_identification_report(&report, json, out)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(message) => {
+            if json {
+                write_json(
+                    err,
+                    serde_json::json!({"error": {"kind": "device_refused", "message": message}}),
+                )?;
+            } else {
+                writeln!(err, "{message}")?;
+            }
+            Ok(ExitCode::from(5))
+        }
+    }
+}
+
+fn collect_host_usb_observations()
+-> Result<Vec<gulikit_core::identity::UsbDeviceObservation>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        gulikit_platform::macos::discover_usb_observations()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        gulikit_platform::linux_sysfs::discover_usb_observations()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err(
+            "Read-only USB device identification currently supports macOS and Linux; use `gulikit-updater catalog` offline on this OS."
+                .into(),
+        )
+    }
+}
+
+fn write_identification_report(
+    report: &IdentificationReport,
+    json: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    if json {
+        return write_json(out, serde_json::json!({"report": report}));
+    }
+    match report {
+        IdentificationReport::NoDevice => {
+            writeln!(
+                out,
+                "No GuliKit device detected. Connect in normal mode to identify, or enter update mode directly."
+            )?;
+        }
+        IdentificationReport::Single(identification) => {
+            write_single_identification(out, identification)?;
+        }
+        IdentificationReport::MultipleDevices(devices) => {
+            writeln!(
+                out,
+                "Multiple GuliKit devices detected ({}). Keep only one connected before updating.",
+                devices.len()
+            )?;
+            for (index, identification) in devices.iter().enumerate() {
+                writeln!(out)?;
+                writeln!(out, "[Device {}]", index + 1)?;
+                write_single_identification(out, identification)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_single_identification(
+    out: &mut impl Write,
+    identification: &DeviceIdentification,
+) -> io::Result<()> {
+    match identification {
+        DeviceIdentification::Exact {
+            usb,
+            mode,
+            product_id,
+            ..
+        } => {
+            let mode_text = mode
+                .as_ref()
+                .map_or_else(|| "unknown".into(), ToString::to_string);
+            writeln!(out, "Identified: {product_id} ({usb}, mode: {mode_text})")?;
+            if let Some(entry) = identification.catalog_entry() {
+                write_catalog_entry(out, entry)?;
+            }
+        }
+        DeviceIdentification::FamilyAmbiguous {
+            usb,
+            mode,
+            family,
+            candidate_ids,
+            reason,
+            ..
+        } => {
+            let mode_text = mode
+                .as_ref()
+                .map_or_else(|| "unknown".into(), ToString::to_string);
+            writeln!(
+                out,
+                "Ambiguous family '{family}' ({usb}, mode: {mode_text}): {reason}"
+            )?;
+            writeln!(out, "  candidates: {}", candidate_ids.join(", "))?;
+        }
+        DeviceIdentification::Conflicting {
+            usb,
+            candidate_ids,
+            reason,
+            ..
+        } => {
+            writeln!(out, "Conflicting device identity ({usb}): {reason}")?;
+            if !candidate_ids.is_empty() {
+                writeln!(out, "  candidates: {}", candidate_ids.join(", "))?;
+            }
+        }
+        DeviceIdentification::Unknown { usb, .. } => {
+            writeln!(out, "Unrecognized USB device ({usb}).")?;
+        }
     }
     Ok(())
 }
@@ -530,5 +667,67 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(out, [] as [u8; 0]);
         }
+    }
+    #[test]
+    fn identification_report_formats_human_and_json_outcomes() {
+        use gulikit_core::{
+            identity::{SHARED_RUNTIME_ZHIXU_USB, UsbDeviceObservation, identify_connected},
+            profile::UsbId,
+        };
+
+        let mut out = Vec::new();
+        write_identification_report(&IdentificationReport::NoDevice, false, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("No GuliKit device detected"));
+
+        let mut ns35 = UsbDeviceObservation {
+            ancestor: 1,
+            generation: 1,
+            usb: UsbId::new(0x1f29, 0x87e1),
+            manufacturer: Some("GuliKit".into()),
+            product_string: Some("GuliKit Switch 2 Dock NS35".into()),
+            bcd_device: None,
+            storage_vendor: None,
+            storage_product: None,
+            volume_label: None,
+        };
+        let exact = identify_connected(std::slice::from_ref(&ns35));
+        let mut out = Vec::new();
+        write_identification_report(&exact, false, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("ns35"), "{text}");
+        assert!(text.contains("unsupported (guidance only)"), "{text}");
+
+        let mut out = Vec::new();
+        write_identification_report(&exact, true, &mut out).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+
+        let generic = UsbDeviceObservation {
+            ancestor: 2,
+            generation: 1,
+            usb: SHARED_RUNTIME_ZHIXU_USB,
+            manufacturer: Some("ZhiXu".into()),
+            product_string: Some("GuliKit Controller A".into()),
+            bcd_device: None,
+            storage_vendor: None,
+            storage_product: None,
+            volume_label: None,
+        };
+        let ambiguous = identify_connected(std::slice::from_ref(&generic));
+        let mut out = Vec::new();
+        write_identification_report(&ambiguous, false, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Ambiguous family"), "{text}");
+
+        ns35.ancestor = 3;
+        let multi = identify_connected(&[ns35, generic]);
+        let mut out = Vec::new();
+        write_identification_report(&multi, false, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("Multiple GuliKit devices detected (2)"),
+            "{text}"
+        );
     }
 }
