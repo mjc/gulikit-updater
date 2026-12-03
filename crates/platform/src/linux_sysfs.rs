@@ -3,7 +3,10 @@
 //! This read-only adapter builds the same [`Snapshot`] consumed by macOS so
 //! passive detection and candidate selection follow identical core rules.
 
-use crate::discovery::{Disk, NativeCandidate, Snapshot, StorageIdentity, UsbIdentity};
+use crate::discovery::{
+    Disk, NativeCandidate, Snapshot, StorageIdentity, UsbIdentity, fnv1a_64, has_conflicting_model,
+    is_bluetooth_storage_profile,
+};
 use gulikit_core::package::Component;
 use std::{
     fs,
@@ -20,20 +23,6 @@ pub const DEFAULT_PROC_MOUNTS: &str = "/proc/mounts";
 const USB_CLASS_MASS_STORAGE: u8 = 0x08;
 const USB_SUBCLASS_SCSI_TRANSPARENT: u8 = 0x06;
 const USB_PROTOCOL_BULK_ONLY_TRANSPORT: u8 = 0x50;
-
-const CONFLICTING_MODEL_TOKENS: &[&str] = &[
-    "ns38",
-    "ns59",
-    "ns08",
-    "ns09",
-    "ns28",
-    "ns29",
-    "ns37",
-    "kk2",
-    "kk3 pro",
-    "kingkong 2",
-    "kingkong2",
-];
 
 /// One parsed entry from Linux `/proc/mounts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -641,65 +630,6 @@ fn is_partition_dir(disk_name: &str, child_name: &str, child_path: &Path) -> boo
     })
 }
 
-fn is_bluetooth_storage_profile(identity: &StorageIdentity) -> bool {
-    identity.vendor.as_deref() == Some("Gamepad")
-        && identity.product.as_deref() == Some("Updater")
-        && identity.revision.as_deref() == Some("1.00")
-}
-
-fn has_conflicting_model(
-    manufacturer: Option<&str>,
-    product: Option<&str>,
-    storage_identities: &[StorageIdentity],
-) -> bool {
-    let mut fields = Vec::new();
-    if let Some(value) = manufacturer {
-        fields.push(value);
-    }
-    if let Some(value) = product {
-        fields.push(value);
-    }
-    for identity in storage_identities {
-        if let Some(value) = identity.vendor.as_deref() {
-            fields.push(value);
-        }
-        if let Some(value) = identity.product.as_deref() {
-            fields.push(value);
-        }
-    }
-    fields.into_iter().any(contains_conflicting_model_token)
-}
-
-fn contains_conflicting_model_token(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    CONFLICTING_MODEL_TOKENS
-        .iter()
-        .any(|token| contains_word_token(&lower, token))
-}
-
-fn contains_word_token(haystack: &str, needle: &str) -> bool {
-    let mut start = 0;
-    while let Some(pos) = haystack[start..].find(needle) {
-        let abs = start + pos;
-        let end = abs + needle.len();
-        let left_ok = abs == 0
-            || !haystack[..abs]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric);
-        let right_ok = end == haystack.len()
-            || !haystack[end..]
-                .chars()
-                .next()
-                .is_some_and(char::is_alphanumeric);
-        if left_ok && right_ok {
-            return true;
-        }
-        start = abs + 1;
-    }
-    false
-}
-
 fn session_ancestor_id(busnum: u64, devpath: &str) -> u64 {
     fnv1a_64(&[
         b"linux-usb-ancestor",
@@ -715,24 +645,6 @@ fn session_generation_id(busnum: u64, devnum: u64, devpath: &str) -> u64 {
         &devnum.to_le_bytes(),
         devpath.as_bytes(),
     ])
-}
-
-fn fnv1a_64(parts: &[&[u8]]) -> u64 {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0100_0000_01b3;
-    let mut hash = OFFSET_BASIS;
-    for part in parts {
-        let len = (part.len() as u64).to_le_bytes();
-        for byte in len {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(PRIME);
-        }
-        for &byte in *part {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(PRIME);
-        }
-    }
-    if hash == 0 { 1 } else { hash }
 }
 
 fn sorted_dir_entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, std::io::Error> {

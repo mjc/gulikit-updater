@@ -19,6 +19,7 @@ pub mod lock;
 pub mod main_worker;
 #[cfg(unix)]
 pub mod volume;
+pub mod windows_discovery;
 
 use gulikit_core::package::{
     ArchiveSelection, Component, MAX_ARCHIVE_SIZE, Model, PackageError, VerifiedPackage,
