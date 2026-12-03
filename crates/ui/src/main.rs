@@ -129,6 +129,7 @@ fn initialize_desktop_backend() -> Result<(), slint::PlatformError> {
         .select()
 }
 
+mod changelog_ui;
 #[cfg(target_os = "macos")]
 mod elevation;
 mod live_ui;

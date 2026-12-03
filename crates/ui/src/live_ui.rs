@@ -448,6 +448,7 @@ pub(super) fn create_mode_with_archive(
     }));
     present(&ui, &driver.borrow().app, &driver.borrow().archive);
     bind_actions(&ui, &driver, demo);
+    super::changelog_ui::bind(&ui);
     let closing = Rc::new(Cell::new(false));
     {
         let (driver, closing) = (driver.clone(), closing.clone());
