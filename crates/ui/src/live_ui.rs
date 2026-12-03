@@ -199,6 +199,8 @@ struct Driver {
     app: LiveApp,
     archive: ArchiveBrowser,
     auto_detect: AutoDetector,
+    auto_select_latest: bool,
+    auto_selected_key: Option<(Component, String)>,
     requests: Sender<Work>,
     cancelled: Arc<AtomicBool>,
 }
@@ -206,6 +208,30 @@ struct Driver {
 impl Driver {
     fn sync_auto_detect_gate(&self) {
         self.auto_detect.set_allowed(self.app.can_auto_detect());
+    }
+
+    fn maybe_auto_select_latest(&mut self, archive_open: bool) -> bool {
+        if !self.auto_select_latest
+            || archive_open
+            || self.archive.is_busy()
+            || self.app.has_selected_package()
+        {
+            return false;
+        }
+        let view = self.app.view();
+        if !view.connected || !view.can_choose_package {
+            return false;
+        }
+        let Some(record) = self.archive.selected_record() else {
+            return false;
+        };
+        let key = (view.component, record.path().to_owned());
+        if self.auto_selected_key.as_ref() == Some(&key) {
+            return false;
+        }
+        self.auto_selected_key = Some(key);
+        self.archive.download();
+        true
     }
 
     fn receive_auto_detect(&mut self) -> bool {
@@ -259,8 +285,9 @@ impl Driver {
         }
     }
 
-    fn receive_archive_events(&mut self, events: &Receiver<ArchiveEvent>) -> bool {
+    fn receive_archive_events(&mut self, events: &Receiver<ArchiveEvent>) -> (bool, bool) {
         let (changed, downloaded) = self.archive.receive(events);
+        let mut selected_supported = false;
         for event in downloaded {
             let ArchiveEvent::Downloaded {
                 path,
@@ -279,6 +306,7 @@ impl Driver {
                     if self.app.view().component == info.component
                         && self.app.use_downloaded_package(path.clone(), info)
                     {
+                        selected_supported = true;
                         self.archive.set_status(format!(
                             "Downloaded and inspected {}. Cached at {}",
                             record.filename(),
@@ -301,7 +329,7 @@ impl Driver {
                     .set_status(format!("Archive download could not be inspected: {error}")),
             }
         }
-        changed
+        (changed, selected_supported)
     }
 }
 
@@ -369,7 +397,7 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
     state.busy = v.busy;
     state.connected = v.connected;
     state.identity_known = v.confirmed && v.connected;
-    state.warning = !can_update && v.page != ModelPage::Verified;
+    state.warning = !can_update && v.page != ModelPage::Verified && v.primary_label != "Up to date";
     let notice = if v.can_update && !ui.get_demo_mode() && !NATIVE_UPDATE_SUPPORTED {
         NATIVE_UPDATE_UNAVAILABLE
     } else {
@@ -628,6 +656,14 @@ fn bind_demo_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
     }
 }
 
+struct ModeOptions {
+    demo: bool,
+    archive: ArchiveBrowser,
+    archive_events: Receiver<ArchiveEvent>,
+    auto_detect: AutoDetector,
+    auto_select_latest: bool,
+}
+
 pub fn create_mode(
     requests: Sender<Work>,
     events: Receiver<Event>,
@@ -647,10 +683,13 @@ pub fn create_mode(
         requests,
         events,
         cancelled,
-        demo,
-        archive,
-        archive_events,
-        auto_detect,
+        ModeOptions {
+            demo,
+            archive,
+            archive_events,
+            auto_detect,
+            auto_select_latest: !demo && !cfg!(test),
+        },
     )
 }
 
@@ -667,10 +706,13 @@ pub(super) fn create_mode_with_archive(
         requests,
         events,
         cancelled,
-        demo,
-        archive,
-        archive_events,
-        AutoDetector::disabled(),
+        ModeOptions {
+            demo,
+            archive,
+            archive_events,
+            auto_detect: AutoDetector::disabled(),
+            auto_select_latest: false,
+        },
     )
 }
 
@@ -686,10 +728,13 @@ pub(super) fn create_mode_with_auto_detect(
         requests,
         events,
         cancelled,
-        false,
-        archive,
-        archive_events,
-        AutoDetector::from_receiver(auto_detect),
+        ModeOptions {
+            demo: false,
+            archive,
+            archive_events,
+            auto_detect: AutoDetector::from_receiver(auto_detect),
+            auto_select_latest: false,
+        },
     )
 }
 
@@ -697,11 +742,15 @@ fn create_mode_inner(
     requests: Sender<Work>,
     events: Receiver<Event>,
     cancelled: Arc<AtomicBool>,
-    demo: bool,
-    archive: ArchiveBrowser,
-    archive_events: Receiver<ArchiveEvent>,
-    auto_detect: AutoDetector,
+    options: ModeOptions,
 ) -> Result<(AppWindow, slint::Timer), slint::PlatformError> {
+    let ModeOptions {
+        demo,
+        archive,
+        archive_events,
+        auto_detect,
+        auto_select_latest,
+    } = options;
     let ui = AppWindow::new()?;
     // Native widgets must use the same light palette as the fixed app surfaces.
     ui.global::<Palette>()
@@ -711,6 +760,8 @@ fn create_mode_inner(
         app: LiveApp::default(),
         archive,
         auto_detect,
+        auto_select_latest,
+        auto_selected_key: None,
         requests,
         cancelled,
     }));
@@ -742,9 +793,13 @@ fn create_mode_inner(
             };
             let mut driver = driver.borrow_mut();
             let op_changed = driver.receive_events(&events);
-            let archive_changed = driver.receive_archive_events(&archive_events);
+            let (archive_changed, close_archive) = driver.receive_archive_events(&archive_events);
+            if close_archive {
+                ui.set_archive_open(false);
+            }
             let detected_changed = driver.receive_auto_detect();
-            if op_changed || archive_changed || detected_changed {
+            let suggested_changed = driver.maybe_auto_select_latest(ui.get_archive_open());
+            if op_changed || archive_changed || detected_changed || suggested_changed {
                 present(&ui, &driver.app, &driver.archive);
                 driver.sync_auto_detect_gate();
             }

@@ -183,6 +183,11 @@ impl LiveApp {
         self.pending.is_some()
     }
 
+    #[must_use]
+    pub fn has_selected_package(&self) -> bool {
+        self.package.is_some()
+    }
+
     /// Whether passive USB discovery may run without interfering with active
     /// work, pending restart verification, or a recovery hold.
     #[must_use]
@@ -868,6 +873,10 @@ impl LiveApp {
             "Choose an original reviewed firmware ZIP."
         } else if self.is_downgrade() && self.policy == VersionPolicy::UpgradeOnly {
             "Selected firmware is older than the installed version. Allow a one-time downgrade to continue."
+        } else if self.selected_decision(VersionPolicy::UpgradeOnly)
+            == Some(VersionDecision::AlreadyCurrent)
+        {
+            "Already up to date. Open Browse archive to choose another version."
         } else if self.selected_decision(self.policy) != Some(VersionDecision::Eligible) {
             "Installed version is unknown, already current, or newer. Update unavailable."
         } else {
@@ -890,6 +899,13 @@ impl LiveApp {
                 "Back to verification".into()
             }
             Page::Connect | Page::Failed => "Inspect controller".into(),
+            Page::Ready if self.package.is_none() => "Select firmware".into(),
+            Page::Ready
+                if self.selected_decision(VersionPolicy::UpgradeOnly)
+                    == Some(VersionDecision::AlreadyCurrent) =>
+            {
+                "Up to date".into()
+            }
             Page::Ready => format!("Update to {}  →", self.target_version()).into(),
             Page::Writing => "Updating…".into(),
             Page::Restart => "Check version  →".into(),

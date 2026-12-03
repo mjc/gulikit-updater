@@ -1323,12 +1323,7 @@ fn archive_browser_keeps_many_versions_compact_and_hands_supported_download_to_l
     );
     assert!(app.ui.get_state().archive_status.contains(&cache_path));
     save_preview(&app.ui, "archive-browser-downloaded-long-cache-path");
-    let download = scroll_until_visible(&app.ui, "Download and inspect", true);
-    inside_window(&app.ui, &download);
-    let close = scroll_until_visible(&app.ui, "Close firmware archive", false);
-    inside_window(&app.ui, &close);
-    close.mock_single_click(PointerEventButton::Left);
-    layout(&app.ui);
+    assert!(!app.ui.get_archive_open());
     inside_window(&app.ui, &element(&app.ui, "Browse firmware archive"));
     assert!(!app.ui.get_state().connected);
 }
