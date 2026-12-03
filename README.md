@@ -8,8 +8,11 @@ Updater for the GuliKit KK3 Max (NS39), with two separate executables:
 - `gulikit-updater` — command-line updater.
 - `gulikit-ui` — Slint desktop app.
 
-Native device access currently supports macOS. Windows and Linux support
-package inspection and the UI demo; their device adapters are unfinished.
+Native device updates currently run on macOS. Windows and Linux support offline
+package inspection, the UI demo, and platform packaging; read-only Linux sysfs
+discovery, least-privilege `udev` rules (`contrib/linux/70-gulikit-updater.rules`),
+and Windows PnP/SCSI pass-through contracts are implemented, while native
+Linux/Windows update execution remains disabled pending hardware verification.
 
 The GUI selects KK3 Max main and Bluetooth packages from the firmware archive.
 The CLI's compiled catalog contains Main 5.9 and Bluetooth 3.23, 3.24 and 5.07.
@@ -25,22 +28,27 @@ devenv shell
 cargo run -p gulikit-ui --bin gulikit-ui
 ```
 
-On macOS, the desktop app inspects the controller, checks the selected firmware
-ZIP and updates either component. It saves a host operation record and requires
-a fresh version read after restart before showing the update as verified.
-Its firmware browser loads the repository's `firmware` branch, lists archived
-KK3 Max main and Bluetooth versions, and downloads complete original ZIPs into
-the application's cache. Select a version and original filename, then use
-**Download and inspect**. Release notes, source links and measured hashes are
-available beside the selection. A cached index and previously verified ZIPs
-remain usable offline; **Refresh** checks for newly archived releases.
+On macOS, the desktop app automatically detects a single controller in Main or
+Bluetooth update mode, inspects its installed version, verifies the selected
+firmware ZIP, and updates that component. Operation records are saved under
+`~/Library/Application Support/gulikit-updater/records/`, and a completed
+transfer stays pending until a fresh post-restart readback on a new USB
+attachment confirms the target version.
 
-The selected KK3 Max record pins the archive revision, ZIP, member and payload
-hashes, target version and parser. The app rechecks the file before transfer.
-Other products and unknown firmware formats remain download-only. A lower
-target version requires **Allow downgrade** for that attempt; equal and unknown
-installed versions remain blocked. Same-version ZIP variants remain distinct
-archive selections, although version readback cannot distinguish their bytes.
+The inline firmware picker loads the repository's `firmware` branch, selects the
+latest archived KK3 Max release for the active component, and downloads complete
+original ZIPs into the application's cache as you choose them. Release notes,
+source links, and measured hashes appear beside the selection. A cached index
+and previously verified ZIPs remain usable offline; **Refresh** checks for newly
+archived releases.
+
+The selected KK3 Max record pins the archive revision, ZIP, member, and payload
+hashes, target version, and parser. The app rechecks the file before transfer.
+Other products and unknown firmware formats remain download-only. A lower target
+version requires **Allow downgrade** for that attempt; matching the installed
+version offers an explicit **Reinstall** action; unknown installed versions
+remain blocked. Same-version ZIP variants remain distinct archive selections,
+although version readback cannot distinguish their bytes.
 
 On macOS, the desktop app runs in your normal user session and inspects Main
 update mode directly without requesting administrator access at launch.
@@ -66,8 +74,9 @@ cargo run --bin gulikit-updater -- --help
 ## Compare firmware changes
 
 Open **Changelog** in the desktop app, choose Main or Bluetooth, and enter the
-**From version** and **To version**. This works before connecting a controller.
-The same comparison is available in the CLI:
+**From version** and **To version** (when a controller and target firmware are
+loaded, those fields pre-fill automatically). This also works before connecting
+a controller. The same comparison is available in the CLI:
 
 ```sh
 cargo run --bin gulikit-updater -- changelog --component bluetooth --from 3.23 --to 5.07
@@ -101,9 +110,10 @@ cargo run --bin gulikit-updater -- probe --component bluetooth --confirm-ns39 --
 cargo run --bin gulikit-updater -- update /path/to/NS38_NS39_BT_V3.24.zip --model kk3-max --component bluetooth --confirm-ns39 --record ./bt-attempt.jsonl --json
 ```
 
-Keep operation records on the host, outside the controller volume. Equal or
-unknown installed versions are not written. A downgrade requires
-`update --allow-downgrade`; it retains the package, model and session checks.
+Keep operation records on the host, outside the controller volume. Unknown
+installed versions are not written. A downgrade requires
+`update --allow-downgrade`, and reinstalling the same version requires
+`update --allow-reinstall`; both retain the package, model, and session checks.
 
 A completed transfer still needs a fresh version read on the same physical
 controller after restart. Re-enter the selected update mode, then create a
