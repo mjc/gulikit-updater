@@ -1,10 +1,33 @@
 //! Portable discovery records produced by native host adapters.
 use gulikit_core::{
     device::{Candidate, Discovery},
+    identity::{
+        DeviceCatalog, DeviceIdentification, IdentificationReport, UsbDeviceObservation,
+        identify_connected,
+    },
     package::Component,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+/// Filter a host-wide list of USB observations to `GuliKit` candidates (dropping
+/// unrelated USB hubs, keyboards, mice, etc.) and classify them through the
+/// shared [`DeviceCatalog`].
+#[must_use]
+pub fn identify_gulikit_devices(observations: &[UsbDeviceObservation]) -> IdentificationReport {
+    let catalog = DeviceCatalog::shared();
+    let relevant: Vec<UsbDeviceObservation> = observations
+        .iter()
+        .filter(|obs| {
+            !matches!(
+                catalog.identify_observation(obs),
+                DeviceIdentification::Unknown { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    identify_connected(&relevant)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub struct Disk {

@@ -7,7 +7,7 @@ use crate::discovery::{
     Disk, NativeCandidate, Snapshot, StorageIdentity, UsbIdentity, fnv1a_64, has_conflicting_model,
     is_bluetooth_storage_profile,
 };
-use gulikit_core::package::Component;
+use gulikit_core::{identity::UsbDeviceObservation, package::Component, profile::UsbId};
 use std::{
     fs,
     io::ErrorKind,
@@ -155,6 +155,125 @@ pub fn discover_with_mounts(usb_root: &Path, mounts: &[MountEntry]) -> Result<Sn
         candidates,
         incomplete,
     })
+}
+
+/// Enumerate read-only [`UsbDeviceObservation`] records for all configured USB
+/// devices under `/sys/bus/usb/devices`, correlated with `/proc/mounts`.
+///
+/// Feed the result into [`crate::discovery::identify_gulikit_devices`] for
+/// optional normal-mode or multi-device identification across all `GuliKit`
+/// controllers, adapters, and docks.
+///
+/// # Errors
+///
+/// Returns an error if the USB sysfs root or `/proc/mounts` cannot be read.
+pub fn discover_usb_observations() -> Result<Vec<UsbDeviceObservation>, String> {
+    discover_usb_observations_at(
+        Path::new(DEFAULT_USB_SYSFS_ROOT),
+        Path::new(DEFAULT_PROC_MOUNTS),
+    )
+}
+
+/// Enumerate read-only [`UsbDeviceObservation`] records from the given sysfs
+/// USB root and mounts file.
+///
+/// # Errors
+///
+/// Returns an error if `usb_root` or `mounts_path` cannot be read.
+pub fn discover_usb_observations_at(
+    usb_root: &Path,
+    mounts_path: &Path,
+) -> Result<Vec<UsbDeviceObservation>, String> {
+    let mounts_content = fs::read_to_string(mounts_path).map_err(|error| {
+        format!(
+            "Failed to read mounts file {}: {error}",
+            mounts_path.display()
+        )
+    })?;
+    let mounts = parse_proc_mounts(&mounts_content);
+    discover_usb_observations_with_mounts(usb_root, &mounts)
+}
+
+/// Enumerate read-only [`UsbDeviceObservation`] records from `usb_root` using
+/// pre-parsed mount entries.
+///
+/// # Errors
+///
+/// Returns an error if `usb_root` cannot be enumerated.
+pub fn discover_usb_observations_with_mounts(
+    usb_root: &Path,
+    mounts: &[MountEntry],
+) -> Result<Vec<UsbDeviceObservation>, String> {
+    let entries = sorted_dir_entries(usb_root).map_err(|error| {
+        format!(
+            "Failed to read USB sysfs root {}: {error}",
+            usb_root.display()
+        )
+    })?;
+
+    let mut observations = Vec::new();
+    let mut ignored = Vec::new();
+
+    for (name, device_path) in entries {
+        if name.contains(':') || !device_path.is_dir() {
+            continue;
+        }
+        let Some((vendor, product)) = read_usb_ids(&name, &device_path, &mut ignored) else {
+            continue;
+        };
+        let Some((busnum, devnum, devpath)) = read_session_keys(&name, &device_path, &mut ignored)
+        else {
+            continue;
+        };
+        if !check_configuration_value(&name, &device_path, &mut ignored) {
+            continue;
+        }
+
+        let ancestor = session_ancestor_id(busnum, &devpath);
+        let generation = session_generation_id(busnum, devnum, &devpath);
+        let manufacturer = read_optional_field(&device_path, "manufacturer", &mut ignored);
+        let product_string = read_optional_field(&device_path, "product", &mut ignored);
+        let bcd_device = read_optional_field(&device_path, "bcdDevice", &mut ignored)
+            .and_then(|raw| parse_hex_u16(&raw));
+
+        let mut storage_identities = Vec::new();
+        let mut disks = Vec::new();
+        let mut mount = None;
+        collect_scsi_and_block(
+            &device_path,
+            ancestor,
+            mounts,
+            &mut storage_identities,
+            &mut disks,
+            &mut mount,
+            &mut ignored,
+        );
+        storage_identities.sort();
+
+        let (storage_vendor, storage_product) = storage_identities
+            .first()
+            .map_or((None, None), |id| (id.vendor.clone(), id.product.clone()));
+        let volume_label = mount
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+
+        observations.push(UsbDeviceObservation {
+            ancestor,
+            generation,
+            usb: UsbId::new(vendor, product),
+            manufacturer,
+            product_string,
+            bcd_device,
+            storage_vendor,
+            storage_product,
+            volume_label,
+        });
+    }
+
+    Ok(observations)
 }
 
 /// Least-privilege Linux `udev` setup guidance for `GuliKit` NS39 update modes.
@@ -1168,6 +1287,85 @@ proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
             assert!(text.contains("8087"), "{text}");
             assert!(text.contains("1024"), "{text}");
             assert!(text.contains("TAG+=\"uaccess\""), "{text}");
+        }
+    }
+
+    #[test]
+    fn usb_observations_feed_shared_identity_catalog_and_ignore_unrelated_devices() {
+        use crate::discovery::identify_gulikit_devices;
+        use gulikit_core::identity::{DeviceIdentification, FlashSupport, IdentificationReport};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let usb_root = tmp.path().join("usb");
+        create_usb_device(
+            &usb_root,
+            &UsbFixture {
+                dir_name: "usb1",
+                vid: "1d6b",
+                pid: "0002",
+                busnum: "1",
+                devnum: "1",
+                devpath: "0",
+                manufacturer: Some("Linux"),
+                product: Some("xHCI Host Controller"),
+                config_value: Some("1"),
+            },
+        );
+        create_usb_device(
+            &usb_root,
+            &UsbFixture {
+                dir_name: "1-2",
+                vid: "046d",
+                pid: "c52b",
+                busnum: "1",
+                devnum: "2",
+                devpath: "2",
+                manufacturer: Some("Logitech"),
+                product: Some("USB Receiver"),
+                config_value: Some("1"),
+            },
+        );
+        let mounts_path = write_mounts(tmp.path(), "/dev/nvme0n1p2 / ext4 rw 0 0\n");
+
+        let none_obs = discover_usb_observations_at(&usb_root, &mounts_path).unwrap();
+        assert_eq!(none_obs.len(), 2);
+        assert_eq!(
+            identify_gulikit_devices(&none_obs),
+            IdentificationReport::NoDevice
+        );
+
+        let dock = create_usb_device(
+            &usb_root,
+            &UsbFixture {
+                dir_name: "1-5",
+                vid: "1f29",
+                pid: "87e1",
+                busnum: "1",
+                devnum: "8",
+                devpath: "5",
+                manufacturer: Some("GuliKit"),
+                product: Some("GuliKit Switch 2 Dock NS35"),
+                config_value: Some("1"),
+            },
+        );
+        write_attr(&dock, "bcdDevice", "0102");
+
+        let with_dock = discover_usb_observations_at(&usb_root, &mounts_path).unwrap();
+        let dock_obs = with_dock
+            .iter()
+            .find(|obs| obs.usb == UsbId::new(0x1f29, 0x87e1))
+            .unwrap();
+        assert_eq!(dock_obs.bcd_device, Some(0x0102));
+        match identify_gulikit_devices(&with_dock) {
+            IdentificationReport::Single(DeviceIdentification::Exact {
+                product_id,
+                flash_support,
+                ..
+            }) => {
+                assert_eq!(product_id, "ns35");
+                assert_eq!(flash_support, FlashSupport::Unsupported);
+            }
+            other => panic!("expected Single Exact ns35, got {other:?}"),
         }
     }
 }

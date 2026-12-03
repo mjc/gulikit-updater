@@ -11,7 +11,9 @@ use crate::discovery::{
     is_bluetooth_storage_profile,
 };
 use gulikit_core::{
+    identity::UsbDeviceObservation,
     package::Component,
+    profile::UsbId,
     scsi::{Sense, SenseError, decode_sense},
 };
 use std::path::PathBuf;
@@ -179,6 +181,67 @@ pub fn build_snapshot(observations: &[WindowsDeviceObservation]) -> Snapshot {
         candidates,
         incomplete,
     }
+}
+
+/// Convert configured top-level Windows USB observations into
+/// [`UsbDeviceObservation`] records suitable for
+/// [`crate::discovery::identify_gulikit_devices`].
+#[must_use]
+pub fn to_usb_observations(observations: &[WindowsDeviceObservation]) -> Vec<UsbDeviceObservation> {
+    let mut out = Vec::new();
+
+    for obs in observations {
+        if !obs.configured {
+            continue;
+        }
+        let Some(parsed) = parse_usb_instance_id(&obs.instance_id) else {
+            continue;
+        };
+        if parsed.interface_number.is_some() {
+            continue;
+        }
+        let Some(location_path) = obs
+            .location_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let Some(session_token) = obs
+            .session_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+
+        let ancestor = session_ancestor_id(location_path);
+        let generation = session_generation_id(location_path, session_token);
+        let first_storage = obs.storage_devices.first();
+        let storage_vendor = first_storage.and_then(|s| clean_optional(s.vendor.as_deref()));
+        let storage_product = first_storage.and_then(|s| clean_optional(s.product.as_deref()));
+        let volume_label = obs
+            .storage_devices
+            .iter()
+            .flat_map(|s| s.volumes.iter())
+            .find_map(|vol| clean_optional(vol.label.as_deref()));
+
+        out.push(UsbDeviceObservation {
+            ancestor,
+            generation,
+            usb: UsbId::new(parsed.usb.vendor, parsed.usb.product),
+            manufacturer: clean_optional(obs.manufacturer.as_deref()),
+            product_string: clean_optional(obs.product.as_deref()),
+            bcd_device: None,
+            storage_vendor,
+            storage_product,
+            volume_label,
+        });
+    }
+
+    out
 }
 
 fn inspect_observation(
@@ -858,5 +921,41 @@ mod tests {
         let bt_text = permission_guidance(Component::Bluetooth);
         assert!(bt_text.contains("8087:1024"));
         assert!(bt_text.contains("IOCTL_SCSI_PASS_THROUGH_DIRECT"));
+    }
+
+    #[test]
+    fn usb_observations_feed_shared_identity_catalog_for_pc05_and_runtime_devices() {
+        use crate::discovery::identify_gulikit_devices;
+        use gulikit_core::identity::{DeviceIdentification, FlashSupport, IdentificationReport};
+
+        let unrelated = WindowsDeviceObservation {
+            instance_id: r"USB\VID_046D&PID_C52B\5&223344&0&1".to_owned(),
+            location_path: Some("PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(1)".to_owned()),
+            session_token: Some("session-9".to_owned()),
+            manufacturer: Some("Logitech".to_owned()),
+            product: Some("USB Receiver".to_owned()),
+            configured: true,
+            interfaces: Vec::new(),
+            storage_devices: Vec::new(),
+            incomplete_reasons: Vec::new(),
+        };
+
+        let mut pc05 = main_observation();
+        pc05.product = None;
+        pc05.storage_devices[0].volumes[0].label = Some("GuliKitPC05".to_owned());
+
+        let obs = to_usb_observations(&[unrelated, pc05]);
+        assert_eq!(obs.len(), 2);
+        match identify_gulikit_devices(&obs) {
+            IdentificationReport::Single(DeviceIdentification::Exact {
+                product_id,
+                flash_support,
+                ..
+            }) => {
+                assert_eq!(product_id, "pc05");
+                assert_eq!(flash_support, FlashSupport::Unsupported);
+            }
+            other => panic!("expected Single Exact pc05, got {other:?}"),
+        }
     }
 }

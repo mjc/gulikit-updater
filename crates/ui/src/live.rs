@@ -1549,14 +1549,46 @@ fn next_phase_after_transfer(
 }
 
 fn enrich_error(error: String, component: Component) -> String {
+    enrich_error_for_host(error, component, gulikit_platform::host::Host::current())
+}
+
+fn enrich_error_for_host(
+    error: String,
+    component: Component,
+    host: gulikit_platform::host::Host,
+) -> String {
     if component == Component::Main
         && error.contains("Unknown or incompatible installed firmware version")
     {
-        "Controller version is unreadable (common before a normal restart). Turn the controller on normally once with USB-C power, then re-enter APG + A."
-            .into()
-    } else {
-        error
+        return "Controller version is unreadable (common before a normal restart). Turn the controller on normally once with USB-C power, then re-enter APG + A."
+            .into();
     }
+    if is_permission_error(&error) {
+        let guidance = match host {
+            gulikit_platform::host::Host::Linux => Some(
+                gulikit_platform::linux_sysfs::permission_guidance(component),
+            ),
+            gulikit_platform::host::Host::Windows => Some(
+                gulikit_platform::windows_discovery::permission_guidance(component),
+            ),
+            _ => None,
+        };
+        if let Some(guidance) = guidance
+            && !error.contains(guidance)
+        {
+            return format!("{error}\n\n{guidance}");
+        }
+    }
+    error
+}
+
+fn is_permission_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
 }
 
 fn operation_notice(error: Option<String>, cleanup_errors: &[String]) -> String {
@@ -1568,4 +1600,58 @@ fn operation_notice(error: Option<String>, cleanup_errors: &[String]) -> String 
         notice.push_str(error);
     }
     notice
+}
+
+#[cfg(test)]
+mod host_error_tests {
+    use super::*;
+    use gulikit_platform::host::Host;
+
+    #[test]
+    fn linux_permission_errors_append_least_privilege_udev_guidance() {
+        let enriched = enrich_error_for_host(
+            "Failed to open USB device: Permission denied (os error 13)".into(),
+            Component::Bluetooth,
+            Host::Linux,
+        );
+        assert!(enriched.contains("Permission denied"));
+        assert!(enriched.contains("TAG+=\"uaccess\""));
+        assert!(enriched.contains("8087"));
+    }
+
+    #[test]
+    fn windows_permission_errors_append_windows_access_guidance() {
+        let enriched = enrich_error_for_host(
+            "Opening handle failed: Access is denied".into(),
+            Component::Bluetooth,
+            Host::Windows,
+        );
+        assert!(enriched.contains("Access is denied"));
+        assert!(enriched.contains("IOCTL_SCSI_PASS_THROUGH_DIRECT"));
+
+        let main = enrich_error_for_host(
+            "Write failed: Access is denied".into(),
+            Component::Main,
+            Host::Windows,
+        );
+        assert!(main.contains("34d3:1100"));
+        assert!(main.contains("FAT"));
+    }
+
+    #[test]
+    fn non_permission_and_macos_errors_preserve_message() {
+        let plain = enrich_error_for_host(
+            "Timed out waiting for device".into(),
+            Component::Main,
+            Host::Linux,
+        );
+        assert_eq!(plain, "Timed out waiting for device");
+
+        let mac = enrich_error_for_host(
+            "Permission denied".into(),
+            Component::Bluetooth,
+            Host::MacOs,
+        );
+        assert_eq!(mac, "Permission denied");
+    }
 }
