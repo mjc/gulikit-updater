@@ -121,9 +121,16 @@ fn watch_macos_usb(
     let mut last_epoch: Option<u64> = None;
     let mut mounting_retries = 0_u8;
     let mut last_sent: Option<DetectionEvent> = None;
+    let mut was_allowed = false;
 
     loop {
         if allowed.load(Ordering::Acquire) {
+            if !was_allowed {
+                was_allowed = true;
+                last_epoch = None;
+                last_sent = None;
+                mounting_retries = 0;
+            }
             let current_epoch = watch
                 .as_ref()
                 .map(gulikit_platform::macos::TopologyWatch::epoch);
@@ -173,6 +180,8 @@ fn watch_macos_usb(
                     }
                 }
             }
+        } else {
+            was_allowed = false;
         }
         let delay = if mounting_retries > 0 {
             Duration::from_millis(250)
@@ -335,7 +344,6 @@ impl Driver {
 
 fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
     let v = app.view();
-    ui.set_same_controller(v.same_controller);
     let can_update = v.can_update && (ui.get_demo_mode() || NATIVE_UPDATE_SUPPORTED);
     ui.set_primary_enabled(
         v.can_primary && !archive.is_busy() && (v.page != ModelPage::Ready || can_update),
@@ -394,6 +402,7 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
         v.can_open_attempt && (ui.get_demo_mode() || cfg!(target_os = "macos"));
     state.can_switch_component = v.can_switch_component && !archive.is_busy();
     state.can_troubleshoot = v.can_troubleshoot;
+    state.can_dismiss_verification = v.can_dismiss_verification;
     state.busy = v.busy;
     state.connected = v.connected;
     state.identity_known = v.confirmed && v.connected;
@@ -501,9 +510,9 @@ fn bind_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
     bind_demo_actions(ui, driver, demo);
     {
         let (weak, driver) = (ui.as_weak(), driver.clone());
-        ui.on_confirm_same(move |confirmed| {
+        ui.on_dismiss_verification(move || {
             act(&weak, &driver, |app| {
-                app.confirm_same_controller(confirmed);
+                app.dismiss_verification();
                 None
             });
         });

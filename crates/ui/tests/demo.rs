@@ -37,8 +37,6 @@ fn demo_uses_the_shared_controller_and_device_operations() {
     app.accept(event);
     assert_eq!(app.view().page, Page::Restart);
     assert_eq!(app.view().installed, "5.8");
-    assert!(app.primary().is_none());
-    app.confirm_same_controller(true);
     let work = app.primary().unwrap();
     app.accept(device.run(work, &cancelled, &mut |_| {}).unwrap());
     assert_eq!(app.view().page, Page::Verified);

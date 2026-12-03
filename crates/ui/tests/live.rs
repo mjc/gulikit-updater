@@ -581,7 +581,13 @@ fn busy_state_locks_requests_and_only_observed_progress_moves_the_bar() {
     });
     assert_eq!(app.view().page, Page::Restart);
     assert_eq!(app.view().installed, "5.8");
-    assert!(app.primary().is_none());
+    assert!(matches!(
+        app.primary(),
+        Some(Work::Verify {
+            same_controller: true,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -593,8 +599,6 @@ fn verified_requires_explicit_association_fresh_generation_matching_version_and_
         (8, "5.9", false),
     ] {
         let mut app = pending();
-        assert!(app.primary().is_none());
-        app.confirm_same_controller(true);
         assert!(matches!(
             app.primary(),
             Some(Work::Verify {
@@ -739,10 +743,6 @@ fn a_loaded_receipt_still_requires_fresh_observation_and_updates_the_display() {
         path: "attempt.jsonl".into(),
         prior,
     });
-    assert!(app.primary().is_none());
-    app.confirm_model(true);
-    assert!(app.primary().is_none());
-    app.confirm_same_controller(true);
     assert!(matches!(app.primary(), Some(Work::Verify { .. })));
     app.accept(Event::Verified(readback(8, "5.9")));
     assert_eq!(app.view().page, Page::Verified);
@@ -1199,12 +1199,89 @@ fn auto_detect_handles_disconnect_selected_package_and_never_loops_or_bypasses_h
     assert!(failing.detect_controller(Some(main_device)).is_none());
     assert!(failing.detect_controller(None).is_none());
     assert!(failing.detect_controller(Some(main_device)).is_some());
+}
 
-    // Pending restart verification and uncertain recovery holds block auto-detection.
+#[test]
+fn auto_detect_verifies_fresh_restart_reports_mismatch_and_respects_holds() {
+    use gulikit_ui::live::DetectedController;
+    use gulikit_updater::updater::Attachment;
+
+    let main_device = DetectedController {
+        component: Component::Main,
+        attachment: Attachment::from(&inspection().target),
+    };
+    let bt_device = DetectedController {
+        component: Component::Bluetooth,
+        attachment: Attachment {
+            ancestor: 20,
+            generation: 9,
+        },
+    };
+
+    // Pending restart verification auto-verifies only on a fresh matching generation.
     let mut waiting = pending();
-    assert!(!waiting.can_auto_detect());
-    assert!(waiting.detect_controller(Some(main_device)).is_none());
+    assert!(waiting.can_auto_detect());
+    assert!(
+        waiting.detect_controller(Some(main_device)).is_none(),
+        "pre-restart generation must not trigger verification"
+    );
+    assert!(
+        waiting.detect_controller(Some(bt_device)).is_none(),
+        "wrong component must not trigger verification"
+    );
+    let restarted_main = DetectedController {
+        component: Component::Main,
+        attachment: Attachment {
+            ancestor: main_device.attachment.ancestor,
+            generation: main_device.attachment.generation + 1,
+        },
+    };
+    assert!(matches!(
+        waiting.detect_controller(Some(restarted_main)),
+        Some(Work::Verify {
+            same_controller: true,
+            ..
+        })
+    ));
+    // Version mismatch reports the actual version, does not loop on the same mount,
+    // and auto-verifies again once a newer generation connects.
+    waiting.accept(Event::Verified(readback(
+        restarted_main.attachment.generation,
+        "5.8",
+    )));
+    assert_eq!(waiting.view().page, Page::Failed);
+    assert!(waiting.view().notice.contains("5.8"));
+    assert!(waiting.view().notice.contains("5.9"));
+    assert!(waiting.detect_controller(Some(restarted_main)).is_none());
+    assert!(waiting.detect_controller(None).is_none());
+    let second_restart = DetectedController {
+        component: Component::Main,
+        attachment: Attachment {
+            ancestor: main_device.attachment.ancestor,
+            generation: main_device.attachment.generation + 2,
+        },
+    };
+    assert!(matches!(
+        waiting.detect_controller(Some(second_restart)),
+        Some(Work::Verify {
+            same_controller: true,
+            ..
+        })
+    ));
+    waiting.accept(Event::Verified(readback(
+        second_restart.attachment.generation,
+        "5.9",
+    )));
+    assert_eq!(waiting.view().page, Page::Verified);
 
+    // Dismissing an unverified receipt clears pending verification without bypassing recovery holds.
+    let mut dismissible = pending();
+    assert!(dismissible.view().can_dismiss_verification);
+    dismissible.dismiss_verification();
+    assert_eq!(dismissible.view().page, Page::Ready);
+    assert!(!dismissible.view().can_dismiss_verification);
+
+    // Uncertain recovery holds still block auto-detection and cannot be dismissed.
     let mut held = ready();
     held.start().unwrap();
     assert!(!held.can_auto_detect());
@@ -1214,5 +1291,8 @@ fn auto_detect_handles_disconnect_selected_package_and_never_loops_or_bypasses_h
         result: attempt(Outcome::OutcomeUnknown),
     });
     assert!(!held.can_auto_detect());
+    assert!(!held.view().can_dismiss_verification);
+    held.dismiss_verification();
+    assert_eq!(held.view().page, Page::Failed);
     assert!(held.detect_controller(Some(main_device)).is_none());
 }

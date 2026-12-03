@@ -119,6 +119,7 @@ pub struct View<'a> {
     pub can_open_attempt: bool,
     pub can_switch_component: bool,
     pub can_troubleshoot: bool,
+    pub can_dismiss_verification: bool,
     pub can_primary: bool,
     pub primary_label: Cow<'a, str>,
     pub notice: &'a str,
@@ -189,20 +190,38 @@ impl LiveApp {
     }
 
     /// Whether passive USB discovery may run without interfering with active
-    /// work, pending restart verification, or a recovery hold.
+    /// work or a recovery hold.
     #[must_use]
     pub fn can_auto_detect(&self) -> bool {
         self.pending.is_none()
             && self.retry_block.is_none()
-            && !self.has_unverified_receipt()
-            && matches!(self.page, Page::Connect | Page::Ready | Page::Failed)
+            && matches!(
+                self.page,
+                Page::Connect | Page::Ready | Page::Restart | Page::Failed
+            )
     }
 
     /// React to a passive discovery observation for an unambiguous update-mode
-    /// controller. Emits `Work::Inspect` only once per observed attachment.
+    /// controller. Emits `Work::Inspect` or `Work::Verify` only once per
+    /// observed attachment.
     pub fn detect_controller(&mut self, detected: Option<DetectedController>) -> Option<Work> {
         if !self.can_auto_detect() {
             return None;
+        }
+        if self.has_unverified_receipt() {
+            let Some(detected) = detected else {
+                self.last_auto_detected = None;
+                return None;
+            };
+            let receipt = self.receipt.as_ref()?;
+            if detected.component != receipt.identity.component
+                || detected.attachment.generation == receipt.identity.generation
+                || self.last_auto_detected == Some(detected)
+            {
+                return None;
+            }
+            self.last_auto_detected = Some(detected);
+            return self.start_verify("Controller reconnected. Checking installed version…");
         }
         let Some(detected) = detected else {
             self.last_auto_detected = None;
@@ -275,6 +294,20 @@ impl LiveApp {
         if self.pending.is_none() {
             self.same_controller = confirmed;
         }
+    }
+    pub fn dismiss_verification(&mut self) {
+        if self.pending.is_some() || self.retry_block.is_some() || !self.has_unverified_receipt() {
+            return;
+        }
+        self.receipt = None;
+        self.same_controller = false;
+        self.last_auto_detected = None;
+        self.page = if self.connected || self.package.is_some() {
+            Page::Ready
+        } else {
+            Page::Connect
+        };
+        self.notice.clear();
     }
     pub fn connect(&mut self) -> Option<Work> {
         if self.pending.is_some() || self.retry_block.is_some() || self.has_unverified_receipt() {
@@ -463,22 +496,27 @@ impl LiveApp {
         self.notice = "Keep USB connected.".into();
         Some(work)
     }
+    fn start_verify(&mut self, notice: &str) -> Option<Work> {
+        let receipt = self.receipt.as_ref()?;
+        self.same_controller = true;
+        self.pending = Some(Job::Verify);
+        self.page = Page::Restart;
+        self.notice = notice.into();
+        Some(Work::Verify {
+            attempt: receipt.path.clone(),
+            confirmed: self.confirmed,
+            same_controller: true,
+            expected_receipt: receipt.identity.clone(),
+        })
+    }
     pub fn primary(&mut self) -> Option<Work> {
         if self.pending.is_some() || self.retry_block.is_some() {
             return None;
         }
         match self.page {
             Page::Ready => self.start(),
-            Page::Restart if self.same_controller && self.has_unverified_receipt() => {
-                let receipt = self.receipt.as_ref()?;
-                self.pending = Some(Job::Verify);
-                self.notice = "Reading the restarted controller…".into();
-                Some(Work::Verify {
-                    attempt: receipt.path.clone(),
-                    confirmed: self.confirmed,
-                    same_controller: self.same_controller,
-                    expected_receipt: receipt.identity.clone(),
-                })
+            Page::Restart if self.has_unverified_receipt() => {
+                self.start_verify("Reading the restarted controller…")
             }
             Page::Writing | Page::Restart => None,
             Page::Verified => self.select_component(if self.component == Component::Main {
@@ -780,6 +818,38 @@ impl LiveApp {
             self.page = Page::Verified;
             self.notice = "Confirmed by a fresh version read after restart.".into();
         } else {
+            if let Some(observation) = &result.verification {
+                self.attachment = Some(Attachment::from(&result.target));
+                self.versions[index(observation.component)] = Some(Inspection {
+                    component: observation.component,
+                    installed_version: observation.version.clone(),
+                    decision: VersionDecision::AlreadyCurrent,
+                    target: result.target.clone(),
+                    raw_version_bytes: result.raw_version_bytes.clone().unwrap_or_default(),
+                    qualified_bot_lun: result.qualified_bot_lun,
+                    cleanup_errors: vec![],
+                    identity_provenance: result.same_unit_association,
+                });
+                self.connected = true;
+                self.confirmed = result.target.has_known_usb_ids(observation.component);
+                if self.notice.is_empty() {
+                    if observation.generation == observation.previous_generation {
+                        self.notice = "Controller did not restart yet. Turn it on normally once, then re-enter update mode.".into();
+                    } else if observation.version != observation.expected_version {
+                        self.notice = if observation.component == Component::Main {
+                            format!(
+                                "Controller still reports {} instead of {}. Turn it on normally once, then re-enter APG + A to check again.",
+                                observation.version, observation.expected_version
+                            )
+                        } else {
+                            format!(
+                                "Controller still reports {} instead of {}. Restart the controller normally, then re-enter update mode.",
+                                observation.version, observation.expected_version
+                            )
+                        };
+                    }
+                }
+            }
             self.page = Page::Failed;
             if self.notice.is_empty() {
                 self.notice =
@@ -829,7 +899,7 @@ impl LiveApp {
             Page::Failed
         };
         self.notice = if verifiable {
-            "Confirm the same physical NS39 before fresh readback. This record cannot resume a transfer."
+            "Reconnect the controller in update mode to check automatically, or click Check version. This record cannot resume a transfer."
         } else {
             "This record does not establish a transfer that can be verified. Inspect its outcome and recovery guidance."
         }.into();
@@ -866,7 +936,7 @@ impl LiveApp {
         } else if !self.notice.is_empty() {
             &self.notice
         } else if self.page == Page::Restart {
-            "Verification pending. Follow this component's restart procedure, then check the installed version."
+            "Verification pending. Re-enter update mode after restart and the version check runs automatically."
         } else if !self.confirmed {
             "Connect the controller in update mode."
         } else if self.package.is_none() {
@@ -888,7 +958,7 @@ impl LiveApp {
             && self.retry_block.is_none()
             && match self.page {
                 Page::Ready => self.can_update(),
-                Page::Restart => self.same_controller && self.has_unverified_receipt(),
+                Page::Restart => self.has_unverified_receipt(),
                 Page::Writing => false,
                 _ => true,
             }
@@ -948,6 +1018,9 @@ impl LiveApp {
             can_troubleshoot: self.pending.is_none()
                 && self.retry_block.is_none()
                 && !self.has_unverified_receipt(),
+            can_dismiss_verification: self.pending.is_none()
+                && self.retry_block.is_none()
+                && self.has_unverified_receipt(),
             can_primary: self.can_primary(),
             primary_label: self.primary_label(),
             notice: self.display_notice(),

@@ -22,6 +22,7 @@ export struct ViewState {
     can-open-attempt: bool,
     can-switch-component: bool,
     can-troubleshoot: bool,
+    can-dismiss-verification: bool,
     busy: bool,
     connected: bool,
     identity-known: bool,
@@ -125,7 +126,6 @@ component RightmostA inherits HorizontalLayout {
 
 export component AppWindow inherits Window {
     in property <bool> demo-mode: false;
-    in-out property <bool> same-controller: false;
     in-out property <bool> allow-downgrade: false;
     in property <bool> primary-enabled: false;
     in property <string> primary-label;
@@ -139,7 +139,7 @@ export component AppWindow inherits Window {
     callback select-package(int);
     callback primary-action();
     callback scenario-selected(int);
-    callback confirm-same(bool);
+    callback dismiss-verification();
     callback set-allow-downgrade(bool);
     callback choose-file();
     callback inspect-controller();
@@ -279,13 +279,6 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    if root.state.page == Page.restart: ActionButton {
-                        text: (root.same-controller ? "☑ " : "☐ ") + "Confirm same controller";
-                        accessible-label: "Confirm same controller";
-                        accessible-role: checkbox; accessible-checked: root.same-controller;
-                        horizontal-stretch: 1; enabled: !root.state.busy;
-                        clicked => { root.same-controller = !root.same-controller; root.confirm-same(root.same-controller); }
-                    }
                     if root.state.page == Page.connect && root.state.can-troubleshoot: VerticalLayout {
                         spacing: 12px;
                         Label { text: "To switch modes: Mode off → normal on, then off again."; }
@@ -356,9 +349,8 @@ export component AppWindow inherits Window {
                         Notice { text: "Keep USB connected."; }
                     }
                     if root.state.page == Page.restart: VerticalLayout {
-                        spacing: 12px;
-                        Label { text: root.state.bluetooth ? "After completion, power off and on normally." : "Wait for automatic power-off and for the GuliKit drive to disappear. Then turn on normally."; }
-                        Label { text: "For fresh readback, turn off and re-enter this component’s update mode:"; }
+                        spacing: 10px;
+                        Label { text: root.state.bluetooth ? "Power off and on normally, then re-enter Bluetooth update mode. Version check runs automatically." : "Wait for automatic power-off, then turn the controller on normally once. Turn it off and hold APG + A — version check runs automatically when GuliKit reappears."; }
                         ModeInstruction { bluetooth: root.state.bluetooth; }
                         ModeInstruction { bluetooth: root.state.bluetooth; keep-held: true; }
                         RightmostA { }
@@ -377,12 +369,12 @@ export component AppWindow inherits Window {
                         Label { text: "You can disconnect."; }
                     }
                     if root.state.page == Page.failed: VerticalLayout {
-                        spacing: 20px;
+                        spacing: 16px;
                         Text { text: "!"; font-size: 36px; color: #92662c; }
                         Notice { text: root.state.error; warning: true; }
                         if root.state.can-troubleshoot: Label { text: "Check the connection before continuing."; }
-                        if !root.state.can-troubleshoot: Label { text: "Keep the controller connected and unchanged."; }
-                        ActionButton { text: "Choose file…"; quiet: true; enabled: root.state.can-choose-package; clicked => { if root.demo-mode { files.show(); } else { root.choose-file(); } } }
+                        if !root.state.can-troubleshoot && !root.state.can-dismiss-verification: Label { text: "Keep the controller connected and unchanged."; }
+                        if root.state.can-choose-package: ActionButton { text: "Choose file…"; quiet: true; enabled: root.state.can-choose-package; clicked => { if root.demo-mode { files.show(); } else { root.choose-file(); } } }
                     }
                         }
                     }
@@ -391,6 +383,7 @@ export component AppWindow inherits Window {
                         if root.state.page == Page.ready: ActionButton { text: "Choose file…"; quiet: true; enabled: root.state.can-choose-package; clicked => { if root.demo-mode { files.show(); } else { root.choose-file(); } } }
                         if root.state.page == Page.writing: ActionButton { text: "Cancel"; quiet: true; clicked => { root.cancel-operation(); } }
                         if root.state.page == Page.failed: ActionButton { text: "View log"; quiet: true; clicked => { root.log-open = true; } }
+                        if (root.state.page == Page.restart || root.state.page == Page.failed) && root.state.can-dismiss-verification: ActionButton { text: "Dismiss"; quiet: true; clicked => { root.dismiss-verification(); } }
                         if root.state.page == Page.connect || root.state.page == Page.restart: ActionButton { text: "Connection help"; quiet: true; enabled: root.state.can-troubleshoot; clicked => { help.show(); } }
                         Rectangle { horizontal-stretch: 1; background: transparent; }
                         primary := ActionButton {

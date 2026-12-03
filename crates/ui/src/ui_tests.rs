@@ -411,7 +411,7 @@ fn loaded_pending_receipt_disables_record_replacement_in_native_controls() {
         app.ui
             .get_state()
             .notice
-            .contains("Confirm the same physical NS39")
+            .contains("This record cannot resume a transfer.")
     );
     assert_eq!(
         element(&app.ui, "Open record…").accessible_enabled(),
@@ -813,9 +813,6 @@ fn shared_controls_only_transfer_on_click_and_only_verify_after_fresh_readback()
     assert_eq!(app.ui.get_state().page, Page::Restart);
     assert_eq!(app.ui.get_state().main_version, "5.8");
     click(&app.ui, "Check version  →");
-    assert!(app.work.try_recv().is_err());
-    click(&app.ui, "Confirm same controller");
-    click(&app.ui, "Check version  →");
     assert!(matches!(
         app.work.try_recv().unwrap(),
         Work::Verify {
@@ -942,9 +939,6 @@ fn demo_controls_use_the_same_inspection_transfer_and_verification_callbacks() {
     demo.click("Update to 5.9  →");
     assert_eq!(demo.app.ui.get_state().page, Page::Restart);
     assert_eq!(demo.app.ui.get_state().main_version, "5.8");
-    demo.click("Check version  →");
-    assert_eq!(demo.app.ui.get_state().page, Page::Restart);
-    demo.click("Confirm same controller");
     demo.click("Check version  →");
     assert_eq!(demo.app.ui.get_state().page, Page::Verified);
     assert_eq!(demo.app.ui.get_state().main_version, "5.9");
@@ -1121,9 +1115,8 @@ fn both_component_flows_show_their_own_restart_procedure() {
     demo.click("Update to 5.9  →");
     element(
         &demo.app.ui,
-        "Wait for automatic power-off and for the GuliKit drive to disappear. Then turn on normally.",
+        "Wait for automatic power-off, then turn the controller on normally once. Turn it off and hold APG + A — version check runs automatically when GuliKit reappears.",
     );
-    demo.click("Confirm same controller");
     demo.click("Check version  →");
     assert_eq!(demo.app.ui.get_state().page, Page::Verified);
     demo.click("Other firmware  →");
@@ -1134,7 +1127,10 @@ fn both_component_flows_show_their_own_restart_procedure() {
     demo.click("NS39 · Bluetooth 5.07");
     demo.click("Update to 5.07  →");
     assert_eq!(demo.app.ui.get_state().page, Page::Restart);
-    element(&demo.app.ui, "After completion, power off and on normally.");
+    element(
+        &demo.app.ui,
+        "Power off and on normally, then re-enter Bluetooth update mode. Version check runs automatically.",
+    );
     element(&demo.app.ui, "Gear / Set button");
 }
 
@@ -1520,4 +1516,94 @@ fn desktop_auto_detects_plugged_in_controller_and_handles_disconnect() {
     layout(&ui);
     assert_eq!(ui.get_state().page, Page::Connect);
     assert!(!ui.get_state().connected);
+}
+
+#[test]
+fn desktop_auto_verifies_when_restarted_controller_reappears() {
+    use super::live_ui::DetectionEvent;
+    use gulikit_core::update::Outcome;
+    use gulikit_ui::live::{DetectedController, Event, Work};
+    use gulikit_updater::updater::Attachment;
+    use std::sync::{Arc, atomic::AtomicBool, mpsc};
+
+    init_backend();
+    let (requests, work) = mpsc::channel();
+    let (events_tx, events_rx) = mpsc::channel();
+    let (detect_tx, detect_rx) = mpsc::channel();
+    let (ui, _timer) = super::live_ui::create_mode_with_auto_detect(
+        requests,
+        events_rx,
+        Arc::new(AtomicBool::new(false)),
+        detect_rx,
+    )
+    .unwrap();
+    layout(&ui);
+
+    // Connect, select package, and complete transfer into Page::Restart.
+    let initial_attachment = Attachment::from(&live_fixtures::inspection().target);
+    detect_tx
+        .send(DetectionEvent::Attached(DetectedController {
+            component: Component::Main,
+            attachment: initial_attachment,
+        }))
+        .unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+    let _ = work.try_recv().unwrap();
+    events_tx
+        .send(Event::Inspected(live_fixtures::inspection()))
+        .unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+    click(&ui, "Choose file…");
+    let _ = work.try_recv().unwrap();
+    events_tx
+        .send(Event::Package {
+            path: "official.zip".into(),
+            info: live_fixtures::package(),
+        })
+        .unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+    layout(&ui);
+    click(&ui, "Update to 5.9  →");
+    assert!(matches!(work.try_recv().unwrap(), Work::Update { .. }));
+    events_tx
+        .send(Event::Transferred {
+            record: "attempt.jsonl".into(),
+            result: live_fixtures::attempt(Outcome::TransferCompletedAwaitingVerification),
+        })
+        .unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+    layout(&ui);
+    assert_eq!(ui.get_state().page, Page::Restart);
+
+    // Reconnecting with a fresh generation automatically starts verification.
+    detect_tx.send(DetectionEvent::Detached).unwrap();
+    detect_tx
+        .send(DetectionEvent::Attached(DetectedController {
+            component: Component::Main,
+            attachment: Attachment {
+                ancestor: initial_attachment.ancestor,
+                generation: initial_attachment.generation + 1,
+            },
+        }))
+        .unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+    layout(&ui);
+    assert!(matches!(
+        work.try_recv().unwrap(),
+        Work::Verify {
+            confirmed: true,
+            same_controller: true,
+            ..
+        }
+    ));
+    events_tx
+        .send(Event::Verified(live_fixtures::readback(
+            initial_attachment.generation + 1,
+            "5.9",
+        )))
+        .unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+    layout(&ui);
+    assert_eq!(ui.get_state().page, Page::Verified);
+    assert_eq!(ui.get_state().main_version, "5.9");
 }
