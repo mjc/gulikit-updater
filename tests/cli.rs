@@ -205,3 +205,74 @@ fn downgrade_opt_in_never_bypasses_package_validation() {
         .code(3);
     assert!(!record.exists());
 }
+
+#[test]
+fn catalog_json_lists_all_products_with_ns39_only_supported() {
+    let result = Command::new(assert_cmd::cargo::cargo_bin!("gulikit-updater"))
+        .args(["catalog", "--json"])
+        .assert()
+        .success();
+    let output: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(output["schema_version"], 1);
+    let products = output["products"].as_array().unwrap();
+    assert_eq!(products.len(), 22);
+    let supported: Vec<&str> = products
+        .iter()
+        .filter(|product| product["flash_support"] == "supported")
+        .map(|product| product["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(supported, ["ns39"]);
+}
+
+#[test]
+fn catalog_category_dock_json_returns_only_ns35() {
+    let result = Command::new(assert_cmd::cargo::cargo_bin!("gulikit-updater"))
+        .args(["catalog", "--category", "dock", "--json"])
+        .assert()
+        .success();
+    let output: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(output["schema_version"], 1);
+    let products = output["products"].as_array().unwrap();
+    assert_eq!(products.len(), 1);
+    assert_eq!(products[0]["id"], "ns35");
+    assert_eq!(products[0]["category"], "dock");
+    assert_eq!(products[0]["flash_support"], "unsupported");
+}
+
+#[test]
+fn catalog_product_pc05_prints_human_summary_and_instructions() {
+    for arg in ["pc05", "PC05"] {
+        let result = Command::new(assert_cmd::cargo::cargo_bin!("gulikit-updater"))
+            .args(["catalog", "--product", arg])
+            .assert()
+            .success();
+        let text = std::str::from_utf8(&result.get_output().stdout).unwrap();
+        assert!(text.contains("PC05"));
+        assert!(text.contains("unsupported"));
+        assert!(text.contains(
+            "Hold the receiver side button while inserting it into a computer USB port."
+        ));
+    }
+}
+
+#[test]
+fn catalog_unknown_product_json_emits_structured_error_and_empty_stdout() {
+    let result = Command::new(assert_cmd::cargo::cargo_bin!("gulikit-updater"))
+        .args(["catalog", "--product", "nonexistent", "--json"])
+        .assert()
+        .code(2);
+    assert_eq!(result.get_output().stdout, [] as [u8; 0]);
+    let error: Value = serde_json::from_slice(&result.get_output().stderr).unwrap();
+    assert_eq!(error["schema_version"], 1);
+    assert_eq!(error["error"]["kind"], "unknown_product");
+
+    let human = Command::new(assert_cmd::cargo::cargo_bin!("gulikit-updater"))
+        .args(["catalog", "--product", "nonexistent"])
+        .assert()
+        .code(2);
+    assert_eq!(human.get_output().stdout, [] as [u8; 0]);
+    assert!(
+        String::from_utf8_lossy(&human.get_output().stderr)
+            .contains("Unknown catalog product 'nonexistent'")
+    );
+}

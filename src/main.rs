@@ -1,5 +1,8 @@
-use clap::{Parser, Subcommand};
-use gulikit_core::package::{Component, Model, catalog};
+use clap::{Parser, Subcommand, ValueEnum};
+use gulikit_core::{
+    identity::{CatalogEntry, DeviceCatalog, FlashSupport, ProductCategory},
+    package::{Component, Model, catalog},
+};
 use gulikit_platform::inspect_package;
 use std::{
     io::{self, Write},
@@ -66,6 +69,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List documented products and update-mode entry guidance without accessing devices.
+    Catalog {
+        /// Filter to one exact catalog product ID (for example, ns39, pc05, or ns35).
+        #[arg(long)]
+        product: Option<String>,
+        /// Filter to one product category.
+        #[arg(long, value_enum)]
+        category: Option<CatalogCategory>,
+        #[arg(long)]
+        json: bool,
+    },
     /// List the reviewed firmware releases supported by this build.
     Packages {
         #[arg(long)]
@@ -89,6 +103,23 @@ enum Command {
         #[command(subcommand)]
         command: PackageCommand,
     },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CatalogCategory {
+    Controller,
+    Adapter,
+    Dock,
+}
+
+impl From<CatalogCategory> for ProductCategory {
+    fn from(category: CatalogCategory) -> Self {
+        match category {
+            CatalogCategory::Controller => Self::Controller,
+            CatalogCategory::Adapter => Self::Adapter,
+            CatalogCategory::Dock => Self::Dock,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -165,6 +196,11 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitC
             };
             write_native_result(native_command(command), json, out, err)
         }
+        Command::Catalog {
+            product,
+            category,
+            json,
+        } => write_catalog(product.as_deref(), category, json, out, err),
         Command::Changelog {
             model,
             component,
@@ -233,6 +269,82 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitC
             }
         },
     }
+}
+
+fn write_catalog(
+    product: Option<&str>,
+    category: Option<CatalogCategory>,
+    json: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<ExitCode> {
+    let catalog = DeviceCatalog::shared();
+    let entries: Vec<&CatalogEntry> = if let Some(product_id) = product {
+        let Some(entry) = catalog
+            .entries()
+            .iter()
+            .find(|entry| entry.id.eq_ignore_ascii_case(product_id))
+        else {
+            let message = format!("Unknown catalog product '{product_id}'.");
+            if json {
+                write_json(
+                    err,
+                    serde_json::json!({"error": {"kind": "unknown_product", "message": message}}),
+                )?;
+            } else {
+                writeln!(err, "{message}")?;
+            }
+            return Ok(ExitCode::from(2));
+        };
+        vec![entry]
+    } else {
+        catalog.entries().iter().collect()
+    };
+
+    let category_filter = category.map(ProductCategory::from);
+    let products: Vec<&CatalogEntry> = entries
+        .into_iter()
+        .filter(|entry| category_filter.is_none_or(|wanted| entry.category == wanted))
+        .collect();
+
+    if json {
+        write_json(out, serde_json::json!({"products": products}))?;
+    } else if products.is_empty() {
+        writeln!(out, "No matching catalog products.")?;
+    } else {
+        for (index, entry) in products.iter().enumerate() {
+            if index > 0 {
+                writeln!(out)?;
+            }
+            write_catalog_entry(out, entry)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_catalog_entry(out: &mut impl Write, entry: &CatalogEntry) -> io::Result<()> {
+    let support = match entry.flash_support {
+        FlashSupport::Supported => "supported",
+        FlashSupport::Unsupported => "unsupported (guidance only)",
+    };
+    writeln!(out, "{} — {}", entry.id, entry.display_name)?;
+    if let Some(model_code) = entry.model_code {
+        writeln!(
+            out,
+            "  category: {} | model: {model_code} | flashing: {support}",
+            entry.category
+        )?;
+    } else {
+        writeln!(out, "  category: {} | flashing: {support}", entry.category)?;
+    }
+    for component in entry.components {
+        writeln!(
+            out,
+            "  {}: {}",
+            component.component, component.entry_instructions
+        )?;
+    }
+    Ok(())
 }
 
 use gulikit_updater::updater::ApplicationError as AppError;

@@ -66,6 +66,7 @@ The CLI lists supported releases and checks original firmware ZIPs without
 accessing a controller. It accepts only original ZIPs matching the reviewed hashes:
 
 ```sh
+cargo run --bin gulikit-updater -- catalog
 cargo run --bin gulikit-updater -- packages
 cargo run --bin gulikit-updater -- package inspect /path/to/KK3_NS38_NS39_V5.9.zip --model kk3-max --component main
 cargo run --bin gulikit-updater -- --help
