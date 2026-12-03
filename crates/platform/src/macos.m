@@ -304,6 +304,132 @@ char *gu_snapshot(uint64_t bound_id) {
                          "failed\"]}");
   }
 }
+
+static NSString *nonempty_string(id value) {
+  if (![value isKindOfClass:NSString.class])
+    return nil;
+  NSString *trimmed = [(NSString *)value
+      stringByTrimmingCharactersInSet:[NSCharacterSet
+                                          whitespaceAndNewlineCharacterSet]];
+  return trimmed.length > 0 ? trimmed : nil;
+}
+
+// Read-only IORegistry enumeration of connected USB devices for optional
+// multi-device identification. Never opens or captures any USB device.
+char *gu_usb_observations(void) {
+  @autoreleasepool {
+    NSMutableDictionary<NSNumber *, NSMutableDictionary *> *devices =
+        [NSMutableDictionary new];
+    io_iterator_t iterator = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault,
+                                     IOServiceMatching("IOUSBHostDevice"),
+                                     &iterator) == KERN_SUCCESS &&
+        iterator) {
+      io_service_t service;
+      while ((service = IOIteratorNext(iterator))) {
+        uint64_t dev_id = entry_id(service);
+        NSDictionary *p = properties(service);
+        NSNumber *vid = [p[@"idVendor"] isKindOfClass:NSNumber.class]
+                            ? p[@"idVendor"]
+                            : nil;
+        NSNumber *pid = [p[@"idProduct"] isKindOfClass:NSNumber.class]
+                            ? p[@"idProduct"]
+                            : nil;
+        NSNumber *bcd =
+            [p[@"bcdDevice"] isKindOfClass:NSNumber.class]
+                ? @([(NSNumber *)p[@"bcdDevice"] unsignedShortValue])
+                : nil;
+        if (dev_id && vid && pid) {
+          NSMutableDictionary *entry = [@{
+            @"ancestor" : @(dev_id),
+            @"generation" : @(dev_id),
+            @"usb" : @{
+              @"vendor" : @(vid.unsignedShortValue),
+              @"product" : @(pid.unsignedShortValue)
+            },
+            @"manufacturer" : nonempty_string(p[@"USB Vendor Name"])
+                ?: NSNull.null,
+            @"product_string" : nonempty_string(p[@"USB Product Name"])
+                ?: NSNull.null,
+            @"bcd_device" : bcd ?: NSNull.null,
+            @"storage_vendor" : NSNull.null,
+            @"storage_product" : NSNull.null,
+            @"volume_label" : NSNull.null
+          } mutableCopy];
+
+          io_iterator_t children = 0;
+          if (IORegistryEntryCreateIterator(service, kIOServicePlane,
+                                            kIORegistryIterateRecursively,
+                                            &children) == KERN_SUCCESS &&
+              children) {
+            io_service_t child;
+            while ((child = IOIteratorNext(children))) {
+              if (IOObjectConformsTo(child, "IOSCSILogicalUnitNub") &&
+                  owned_descendant(dev_id, usb_ancestor(child))) {
+                NSDictionary *cp = properties(child);
+                NSString *sv = nonempty_string(cp[@"Vendor Identification"]);
+                NSString *sp = nonempty_string(cp[@"Product Identification"]);
+                if (sv && entry[@"storage_vendor"] == NSNull.null)
+                  entry[@"storage_vendor"] = sv;
+                if (sp && entry[@"storage_product"] == NSNull.null)
+                  entry[@"storage_product"] = sp;
+              }
+              IOObjectRelease(child);
+            }
+            IOObjectRelease(children);
+          }
+          devices[@(dev_id)] = entry;
+        }
+        IOObjectRelease(service);
+      }
+      IOObjectRelease(iterator);
+    }
+
+    DASessionRef session = DASessionCreate(kCFAllocatorDefault);
+    iterator = 0;
+    if (session &&
+        IOServiceGetMatchingServices(kIOMainPortDefault,
+                                     IOServiceMatching("IOMedia"),
+                                     &iterator) == KERN_SUCCESS &&
+        iterator) {
+      io_service_t service;
+      while ((service = IOIteratorNext(iterator))) {
+        uint64_t id = usb_ancestor(service);
+        NSMutableDictionary *entry = id ? devices[@(id)] : nil;
+        if (entry && entry[@"volume_label"] == NSNull.null) {
+          NSDictionary *p = properties(service);
+          NSString *bsd = [p[@"BSD Name"] isKindOfClass:NSString.class]
+                              ? p[@"BSD Name"]
+                              : nil;
+          DADiskRef disk =
+              bsd ? DADiskCreateFromBSDName(kCFAllocatorDefault, session,
+                                            bsd.UTF8String)
+                  : NULL;
+          NSDictionary *description =
+              disk ? CFBridgingRelease(DADiskCopyDescription(disk)) : nil;
+          NSString *label = nonempty_string(description[(
+              __bridge NSString *)kDADiskDescriptionVolumeNameKey]);
+          if (label)
+            entry[@"volume_label"] = label;
+          if (disk)
+            CFRelease(disk);
+        }
+        IOObjectRelease(service);
+      }
+      IOObjectRelease(iterator);
+    }
+    if (session)
+      CFRelease(session);
+
+    NSError *error = nil;
+    NSData *json =
+        [NSJSONSerialization dataWithJSONObject:devices.allValues
+                                        options:NSJSONWritingSortedKeys
+                                          error:&error];
+    return json ? strndup(json.bytes, json.length) : strdup("[]");
+  }
+}
+
 void gu_free(void *value) { free(value); }
 
 char *gu_running_executable_cdhash(void) {

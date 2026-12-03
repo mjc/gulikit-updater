@@ -20,6 +20,7 @@ use std::{
 
 unsafe extern "C" {
     fn gu_snapshot(bound_id: u64) -> *mut c_char;
+    fn gu_usb_observations() -> *mut c_char;
     #[cfg(test)]
     fn gu_collect_profile_fixture(root: u64, json: *const c_char) -> *mut c_char;
     #[cfg(test)]
@@ -107,6 +108,30 @@ pub fn running_executable_cdhash() -> Result<String, String> {
 /// Returns an error if native enumeration fails or its snapshot cannot be decoded.
 pub fn discover() -> Result<Snapshot, String> {
     discover_bound(0)
+}
+
+/// Enumerate read-only [`gulikit_core::identity::UsbDeviceObservation`] records
+/// for connected USB devices on macOS without opening or capturing any device.
+///
+/// Feed the result into [`crate::discovery::identify_gulikit_devices`] for
+/// optional normal-mode or multi-device identification.
+///
+/// # Errors
+///
+/// Returns an error if native USB enumeration allocation or JSON decoding fails.
+pub fn discover_usb_observations()
+-> Result<Vec<gulikit_core::identity::UsbDeviceObservation>, String> {
+    // SAFETY: gu_usb_observations returns an owned, NUL-terminated allocation or null;
+    // gu_free is its matching deallocator. No borrowed bridge storage escapes.
+    unsafe {
+        let ptr = NonNull::new(gu_usb_observations())
+            .ok_or("Native USB observation allocation failed")?;
+        let bytes = CStr::from_ptr(ptr.as_ptr()).to_bytes();
+        let result = serde_json::from_slice(bytes)
+            .map_err(|error| format!("Invalid native USB observations: {error}"));
+        gu_free(ptr.as_ptr().cast());
+        result
+    }
 }
 // Only an already selected, held USB entry and unchanged topology may preserve
 // recognition after our own capture removes its cached storage identity node.
@@ -1375,5 +1400,10 @@ mod tests {
         }
         assert!(transfer_result(0, 21, &data, "").is_err());
         assert_eq!(transfer_result(0, 7, &data, "").unwrap(), 7);
+    }
+    #[test]
+    fn read_only_usb_observations_decode_cleanly() {
+        let observations = super::discover_usb_observations().unwrap();
+        let _report = crate::discovery::identify_gulikit_devices(&observations);
     }
 }
