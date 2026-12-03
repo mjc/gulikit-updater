@@ -577,11 +577,28 @@ pub fn execute_raw(
     {
         native::execute(request, None, None, cancelled, progress)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (cancelled, progress);
+        if matches!(request, Request::Devices) {
+            let discovery = gulikit_platform::linux_sysfs::discover()?;
+            return Ok(devices_response(&discovery));
+        }
+        Err("Native device updates currently support macOS only; read-only discovery and package inspection work on Linux".into())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (request, cancelled, progress);
         Err("Native device access currently supports macOS only; package inspection works on this OS".into())
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn devices_response(discovery: &Snapshot) -> serde_json::Value {
+    serde_json::json!({
+        "discovery": discovery,
+        "coverage": "Observed GuliKit update profiles and correlated GuliKit volumes. Put only one device in update mode; future unknown identities may not be recognized."
+    })
 }
 #[cfg(target_os = "macos")]
 /// Execute a supervised Main update while retaining the guardian's lease.
@@ -1047,5 +1064,21 @@ mod tests {
         );
         assert!(!partial.cleanup_errors[0].contains("Restart normally"));
         assert!(!advice.contains("Power off and on normally"));
+    }
+
+    #[test]
+    fn devices_response_decodes_to_devices_reply() {
+        let snapshot = Snapshot {
+            candidates: Vec::new(),
+            incomplete: Vec::new(),
+        };
+        let value = devices_response(&snapshot);
+        match ReplyContext::Devices.decode(value).unwrap() {
+            Reply::Devices(devices) => {
+                assert_eq!(devices.discovery.candidates, Vec::<NativeCandidate>::new());
+                assert_eq!(devices.discovery.incomplete, Vec::<String>::new());
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
     }
 }
