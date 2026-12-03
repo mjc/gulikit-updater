@@ -5,6 +5,7 @@ pub mod bot;
 pub mod changelog;
 pub mod device;
 pub mod package;
+pub mod profile;
 pub mod scsi;
 pub mod update;
 pub mod version;
