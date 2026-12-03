@@ -42,10 +42,10 @@ target version requires **Allow downgrade** for that attempt; equal and unknown
 installed versions remain blocked. Same-version ZIP variants remain distinct
 archive selections, although version readback cannot distinguish their bytes.
 
-On macOS, the app requests administrator authorization at launch for native USB
-access. Cancelling the system dialog exits before opening a controller. Demo
-mode does not request authorization. Native GUI updates still need hardware
-acceptance.
+On macOS, the desktop app runs in your normal user session and inspects Main
+update mode directly without requesting administrator access at launch.
+Bluetooth USB capture will move to the on-demand `SMAppService` helper. Native
+GUI updates still need hardware acceptance.
 
 Add `-- --demo` to use an in-memory device through the same UI callbacks and
 worker, without USB, files or dialogs:
