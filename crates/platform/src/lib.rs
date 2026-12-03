@@ -12,6 +12,7 @@ mod completion;
 pub mod discovery;
 pub mod host;
 pub mod journal;
+pub mod linux_sysfs;
 #[cfg(unix)]
 pub mod lock;
 #[cfg(unix)]
