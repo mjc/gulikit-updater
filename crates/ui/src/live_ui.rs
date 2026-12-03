@@ -397,6 +397,7 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
     state.can_update = can_update;
     state.is_downgrade = v.is_downgrade;
     state.can_allow_downgrade = v.can_allow_downgrade && !archive.is_busy();
+    state.can_allow_reinstall = v.can_allow_reinstall && !archive.is_busy();
     state.can_choose_package = v.can_choose_package && !archive.is_busy();
     state.can_open_attempt =
         v.can_open_attempt && (ui.get_demo_mode() || cfg!(target_os = "macos"));
@@ -415,6 +416,7 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
     update_text(&mut state.notice, notice);
     state.error = state.notice.clone();
     ui.set_allow_downgrade(v.allow_downgrade);
+    ui.set_allow_reinstall(v.allow_reinstall);
     update_text(&mut state.status, status);
     update_log(&mut state.log, v.log);
     present_archive(&mut state, &archive.view());
@@ -522,6 +524,16 @@ fn bind_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
         ui.on_set_allow_downgrade(move |allow| {
             let mut driver = driver.borrow_mut();
             driver.app.set_allow_downgrade(allow);
+            if let Some(ui) = weak.upgrade() {
+                present(&ui, &driver.app, &driver.archive);
+            }
+        });
+    }
+    {
+        let (weak, driver) = (ui.as_weak(), driver.clone());
+        ui.on_set_allow_reinstall(move |allow| {
+            let mut driver = driver.borrow_mut();
+            driver.app.set_allow_reinstall(allow);
             if let Some(ui) = weak.upgrade() {
                 present(&ui, &driver.app, &driver.archive);
             }

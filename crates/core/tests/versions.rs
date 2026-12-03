@@ -166,6 +166,16 @@ fn selected_reviewed_release_controls_direction_for_all_supported_versions() {
         VersionDecision::AlreadyCurrent
     );
     assert_eq!(
+        main.decision_for_installed("5.9", VersionPolicy::AllowReinstall)
+            .unwrap(),
+        VersionDecision::Eligible
+    );
+    assert_eq!(
+        main.decision_for_installed("5.10", VersionPolicy::AllowReinstall)
+            .unwrap(),
+        VersionDecision::NewerThanSupported
+    );
+    assert_eq!(
         main.decision_for_installed("5.10", VersionPolicy::UpgradeOnly)
             .unwrap(),
         VersionDecision::NewerThanSupported

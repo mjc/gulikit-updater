@@ -501,8 +501,6 @@ impl MainPort for MainSession {
         self.volume.create(member).map_err(Into::into)
     }
     fn write(&mut self, bytes: &[u8]) -> Result<usize, gulikit_core::update::SubmissionError> {
-        self.check_session()
-            .map_err(gulikit_core::update::SubmissionError::before)?;
         self.volume.write(bytes)
     }
     fn flush(&mut self) -> Result<(), String> {

@@ -14,6 +14,7 @@ pub fn update(command: Command) -> Result<Value, AppError> {
         record,
         model,
         allow_downgrade,
+        allow_reinstall,
         confirm_ns39,
         ..
     } = command
@@ -32,6 +33,8 @@ pub fn update(command: Command) -> Result<Value, AppError> {
             confirm_ns39,
             policy: if allow_downgrade {
                 VersionPolicy::AllowDowngrade
+            } else if allow_reinstall {
+                VersionPolicy::AllowReinstall
             } else {
                 VersionPolicy::UpgradeOnly
             },

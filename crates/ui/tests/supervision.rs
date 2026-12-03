@@ -62,7 +62,7 @@ fn run_guardian(
         serde_json::json!({
             "archive": archive.as_os_str().as_bytes(),
             "record": record.as_os_str().as_bytes(),
-            "model": "kk3-max", "allow_downgrade": false, "confirm_ns39": true,
+            "model": "kk3-max", "policy": "upgrade_only", "confirm_ns39": true,
             "expected_attachment": {"ancestor":42,"generation":7},
             "expected_package": expected_package
         }),

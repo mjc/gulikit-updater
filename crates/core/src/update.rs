@@ -753,8 +753,10 @@ fn write_main_payload(
             }
             return Err("Cancelled after firmware submission".into());
         }
-        port.check_session()?;
-        let bytes = &payload[offset..(offset + 4096).min(payload.len())];
+        if offset > 0 {
+            port.check_session()?;
+        }
+        let bytes = &payload[offset..];
         let count = match port.write(bytes) {
             Ok(count) if count <= bytes.len() => {
                 record.bytes_submitted += count;

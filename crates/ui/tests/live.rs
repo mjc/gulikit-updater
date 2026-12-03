@@ -1296,3 +1296,37 @@ fn auto_detect_verifies_fresh_restart_reports_mismatch_and_respects_holds() {
     assert_eq!(held.view().page, Page::Failed);
     assert!(held.detect_controller(Some(main_device)).is_none());
 }
+
+#[test]
+fn reinstall_opt_in_permits_one_same_version_repair_transfer_then_resets() {
+    let mut app = LiveApp::default();
+    app.connect().unwrap();
+    let mut current = inspection();
+    current.installed_version = "5.9".into();
+    current.decision = VersionDecision::AlreadyCurrent;
+    app.accept(Event::Inspected(current));
+    app.choose_package().unwrap();
+    app.accept(Event::Package {
+        path: "official-5.9.zip".into(),
+        info: package(),
+    });
+    assert!(!app.can_update());
+    assert!(app.view().is_reinstall);
+    assert!(app.view().can_allow_reinstall);
+    assert_eq!(app.view().primary_label, "Up to date");
+
+    app.set_allow_reinstall(true);
+    assert!(app.can_update());
+    assert!(app.view().allow_reinstall);
+    assert_eq!(app.view().primary_label, "Reinstall 5.9  →");
+
+    let work = app.start().unwrap();
+    assert!(matches!(
+        work,
+        Work::Update {
+            policy: VersionPolicy::AllowReinstall,
+            ..
+        }
+    ));
+    assert!(!app.view().allow_reinstall);
+}

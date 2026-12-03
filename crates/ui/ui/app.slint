@@ -18,6 +18,7 @@ export struct ViewState {
     can-update: bool,
     is-downgrade: bool,
     can-allow-downgrade: bool,
+    can-allow-reinstall: bool,
     can-choose-package: bool,
     can-open-attempt: bool,
     can-switch-component: bool,
@@ -127,6 +128,7 @@ component RightmostA inherits HorizontalLayout {
 export component AppWindow inherits Window {
     in property <bool> demo-mode: false;
     in-out property <bool> allow-downgrade: false;
+    in-out property <bool> allow-reinstall: false;
     in property <bool> primary-enabled: false;
     in property <string> primary-label;
     title: root.demo-mode ? "GuliKit updater · Demo" : "GuliKit updater";
@@ -141,6 +143,7 @@ export component AppWindow inherits Window {
     callback scenario-selected(int);
     callback dismiss-verification();
     callback set-allow-downgrade(bool);
+    callback set-allow-reinstall(bool);
     callback choose-file();
     callback inspect-controller();
     callback open-attempt();
@@ -321,6 +324,20 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Label { text: "This permits one update to a version older than the installed firmware."; font-size: 11px; }
+                        }
+                        if root.state.can-allow-reinstall: VerticalLayout {
+                            spacing: 4px;
+                            ActionButton {
+                                text: (root.allow-reinstall ? "☑ " : "☐ ") + "Reinstall / repair selected firmware";
+                                accessible-label: "Reinstall / repair selected firmware";
+                                accessible-role: checkbox; accessible-checked: root.allow-reinstall;
+                                enabled: !root.state.busy;
+                                clicked => {
+                                    root.allow-reinstall = !root.allow-reinstall;
+                                    root.set-allow-reinstall(root.allow-reinstall);
+                                }
+                            }
+                            Label { text: "Reflashes the same version once to repair a controller stuck in update mode."; font-size: 11px; }
                         }
                         HorizontalLayout {
                             spacing: 10px; alignment: start;

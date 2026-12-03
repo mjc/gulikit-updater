@@ -22,6 +22,7 @@ fn request(command: Command, package: Option<VerifiedPackage>) -> Result<Request
         Command::Update {
             path,
             allow_downgrade,
+            allow_reinstall,
             confirm_ns39,
             record,
             ..
@@ -33,6 +34,8 @@ fn request(command: Command, package: Option<VerifiedPackage>) -> Result<Request
             expected_attachment: None,
             policy: if allow_downgrade {
                 VersionPolicy::AllowDowngrade
+            } else if allow_reinstall {
+                VersionPolicy::AllowReinstall
             } else {
                 VersionPolicy::UpgradeOnly
             },

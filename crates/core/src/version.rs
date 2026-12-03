@@ -21,6 +21,7 @@ pub enum VersionPolicy {
     #[default]
     UpgradeOnly,
     AllowDowngrade,
+    AllowReinstall,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -30,6 +31,9 @@ pub struct UnknownVersion;
 fn decision<T: Ord + Copy>(current: T, target: T, policy: VersionPolicy) -> VersionDecision {
     match current.cmp(&target) {
         std::cmp::Ordering::Less => VersionDecision::Eligible,
+        std::cmp::Ordering::Equal if policy == VersionPolicy::AllowReinstall => {
+            VersionDecision::Eligible
+        }
         std::cmp::Ordering::Equal => VersionDecision::AlreadyCurrent,
         std::cmp::Ordering::Greater if policy == VersionPolicy::AllowDowngrade => {
             VersionDecision::Eligible

@@ -40,7 +40,7 @@ struct WorkerRequest {
     archive: Vec<u8>,
     record: Vec<u8>,
     model: String,
-    allow_downgrade: bool,
+    policy: VersionPolicy,
     confirm_ns39: bool,
     expected_attachment: Option<Attachment>,
     expected_package: Option<PackageInfo>,
@@ -67,7 +67,7 @@ pub fn update(
         archive: request.archive.as_os_str().as_bytes().to_vec(),
         record: request.record.as_os_str().as_bytes().to_vec(),
         model: request.model.to_string(),
-        allow_downgrade: request.policy == VersionPolicy::AllowDowngrade,
+        policy: request.policy,
         confirm_ns39: request.confirm_ns39,
         expected_attachment: request.expected_attachment,
         expected_package: request.expected_package,
@@ -162,11 +162,7 @@ fn worker(channel: &mut Channel) -> Result<(), ApplicationError> {
         confirm_ns39: request.confirm_ns39,
         record,
         expected_attachment: request.expected_attachment,
-        policy: if request.allow_downgrade {
-            VersionPolicy::AllowDowngrade
-        } else {
-            VersionPolicy::UpgradeOnly
-        },
+        policy: request.policy,
     };
     let value = updater::execute_main_worker(
         command,

@@ -39,6 +39,9 @@ enum Command {
         /// Permit the reviewed selected release to replace a newer installed version.
         #[arg(long)]
         allow_downgrade: bool,
+        /// Permit reflashing the same reviewed firmware version to repair a controller.
+        #[arg(long, conflicts_with = "allow_downgrade")]
+        allow_reinstall: bool,
         #[arg(long)]
         model: Model,
         #[arg(long)]

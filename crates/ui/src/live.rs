@@ -104,6 +104,9 @@ pub struct View<'a> {
     pub allow_downgrade: bool,
     pub is_downgrade: bool,
     pub can_allow_downgrade: bool,
+    pub allow_reinstall: bool,
+    pub is_reinstall: bool,
+    pub can_allow_reinstall: bool,
     pub busy: bool,
     pub connected: bool,
     pub main_version: &'a str,
@@ -372,9 +375,25 @@ impl LiveApp {
             return;
         }
         if !allow {
-            self.policy = VersionPolicy::UpgradeOnly;
+            if self.policy == VersionPolicy::AllowDowngrade {
+                self.policy = VersionPolicy::UpgradeOnly;
+            }
         } else if self.can_allow_downgrade() {
             self.policy = VersionPolicy::AllowDowngrade;
+        }
+    }
+
+    /// Change the current, one-attempt permission to reinstall the same version.
+    pub fn set_allow_reinstall(&mut self, allow: bool) {
+        if self.pending.is_some() {
+            return;
+        }
+        if !allow {
+            if self.policy == VersionPolicy::AllowReinstall {
+                self.policy = VersionPolicy::UpgradeOnly;
+            }
+        } else if self.can_allow_reinstall() {
+            self.policy = VersionPolicy::AllowReinstall;
         }
     }
 
@@ -459,7 +478,10 @@ impl LiveApp {
         self.selected_decision(VersionPolicy::UpgradeOnly)
             == Some(VersionDecision::NewerThanSupported)
     }
-    fn can_allow_downgrade(&self) -> bool {
+    fn is_reinstall(&self) -> bool {
+        self.selected_decision(VersionPolicy::UpgradeOnly) == Some(VersionDecision::AlreadyCurrent)
+    }
+    fn can_override_policy(&self) -> bool {
         self.can_choose_package()
             && self.confirmed
             && self.connected
@@ -470,7 +492,12 @@ impl LiveApp {
             && self.package.as_ref().is_some_and(|package| {
                 package.info.model == Model::Kk3Max && package.info.component == self.component
             })
-            && self.is_downgrade()
+    }
+    fn can_allow_downgrade(&self) -> bool {
+        self.can_override_policy() && self.is_downgrade()
+    }
+    fn can_allow_reinstall(&self) -> bool {
+        self.can_override_policy() && self.is_reinstall()
     }
     pub fn start(&mut self) -> Option<Work> {
         if !self.can_update() {
@@ -943,10 +970,8 @@ impl LiveApp {
             "Choose an original reviewed firmware ZIP."
         } else if self.is_downgrade() && self.policy == VersionPolicy::UpgradeOnly {
             "Selected firmware is older than the installed version. Allow a one-time downgrade to continue."
-        } else if self.selected_decision(VersionPolicy::UpgradeOnly)
-            == Some(VersionDecision::AlreadyCurrent)
-        {
-            "Already up to date. Open Browse archive to choose another version."
+        } else if self.is_reinstall() && self.policy == VersionPolicy::UpgradeOnly {
+            "Already up to date. Check Reinstall below to repair firmware, or open Browse archive for another version."
         } else if self.selected_decision(self.policy) != Some(VersionDecision::Eligible) {
             "Installed version is unknown, already current, or newer. Update unavailable."
         } else {
@@ -970,11 +995,11 @@ impl LiveApp {
             }
             Page::Connect | Page::Failed => "Inspect controller".into(),
             Page::Ready if self.package.is_none() => "Select firmware".into(),
-            Page::Ready
-                if self.selected_decision(VersionPolicy::UpgradeOnly)
-                    == Some(VersionDecision::AlreadyCurrent) =>
-            {
+            Page::Ready if self.is_reinstall() && self.policy == VersionPolicy::UpgradeOnly => {
                 "Up to date".into()
+            }
+            Page::Ready if self.is_reinstall() => {
+                format!("Reinstall {}  →", self.target_version()).into()
             }
             Page::Ready => format!("Update to {}  →", self.target_version()).into(),
             Page::Writing => "Updating…".into(),
@@ -992,6 +1017,9 @@ impl LiveApp {
             allow_downgrade: self.policy == VersionPolicy::AllowDowngrade,
             is_downgrade: self.is_downgrade(),
             can_allow_downgrade: self.can_allow_downgrade(),
+            allow_reinstall: self.policy == VersionPolicy::AllowReinstall,
+            is_reinstall: self.is_reinstall(),
+            can_allow_reinstall: self.can_allow_reinstall(),
             busy: self.is_busy(),
             connected: self.connected,
             main_version: self.installed_version(Component::Main),
