@@ -1085,3 +1085,134 @@ fn eligibility_tracks_each_selected_bluetooth_release() {
         }
     }
 }
+
+#[test]
+fn auto_detect_inspects_main_and_switches_to_bluetooth_on_connect() {
+    use gulikit_ui::live::DetectedController;
+    use gulikit_updater::updater::Attachment;
+
+    let main_device = DetectedController {
+        component: Component::Main,
+        attachment: Attachment::from(&inspection().target),
+    };
+    let mut app = LiveApp::default();
+    assert!(matches!(
+        app.detect_controller(Some(main_device)),
+        Some(Work::Inspect {
+            component: Component::Main,
+            confirmed: false,
+        })
+    ));
+    assert!(
+        app.detect_controller(Some(main_device)).is_none(),
+        "busy inspection blocks duplicate auto-detect"
+    );
+    app.accept(Event::Inspected(inspection()));
+    assert_eq!(app.view().page, Page::Ready);
+    assert!(app.view().connected);
+    assert!(app.detect_controller(Some(main_device)).is_none());
+
+    // Switching component manually while Main stays plugged in does not fight the user.
+    app.select_component(Component::Bluetooth);
+    assert_eq!(app.view().component, Component::Bluetooth);
+    assert!(app.detect_controller(Some(main_device)).is_none());
+
+    // Unplugging clears the remembered attachment; plugging in Bluetooth auto-inspects it.
+    assert!(app.detect_controller(None).is_none());
+    let bt_device = DetectedController {
+        component: Component::Bluetooth,
+        attachment: Attachment {
+            ancestor: 20,
+            generation: 9,
+        },
+    };
+    assert!(matches!(
+        app.detect_controller(Some(bt_device)),
+        Some(Work::Inspect {
+            component: Component::Bluetooth,
+            confirmed: false,
+        })
+    ));
+
+    // Starting on Connect (default Main) with Bluetooth plugged in switches automatically.
+    let mut fresh = LiveApp::default();
+    assert!(matches!(
+        fresh.detect_controller(Some(bt_device)),
+        Some(Work::Inspect {
+            component: Component::Bluetooth,
+            confirmed: false,
+        })
+    ));
+    assert_eq!(fresh.view().component, Component::Bluetooth);
+}
+
+#[test]
+fn auto_detect_handles_disconnect_selected_package_and_never_loops_or_bypasses_holds() {
+    use gulikit_ui::live::DetectedController;
+    use gulikit_updater::updater::Attachment;
+
+    let main_device = DetectedController {
+        component: Component::Main,
+        attachment: Attachment::from(&inspection().target),
+    };
+    let bt_device = DetectedController {
+        component: Component::Bluetooth,
+        attachment: Attachment {
+            ancestor: 20,
+            generation: 9,
+        },
+    };
+
+    // Unplugging an inspected controller without a package returns to Connect.
+    let mut app = LiveApp::default();
+    app.detect_controller(Some(main_device)).unwrap();
+    app.accept(Event::Inspected(inspection()));
+    assert_eq!(app.view().page, Page::Ready);
+    assert!(app.detect_controller(None).is_none());
+    assert_eq!(app.view().page, Page::Connect);
+    assert!(!app.view().connected);
+
+    // A selected package stays intact if the wrong component attaches, and auto-inspects when matching.
+    app.choose_package().unwrap();
+    app.accept(Event::Package {
+        path: "official.zip".into(),
+        info: package(),
+    });
+    assert!(app.detect_controller(Some(bt_device)).is_none());
+    assert_eq!(app.view().component, Component::Main);
+    assert_eq!(app.view().filename, "official.zip");
+    assert!(matches!(
+        app.detect_controller(Some(main_device)),
+        Some(Work::Inspect {
+            component: Component::Main,
+            confirmed: false,
+        })
+    ));
+    app.accept(Event::Inspected(inspection()));
+    assert!(app.can_update());
+
+    // Failed auto-inspection does not retry the same attachment until unplugged.
+    let mut failing = LiveApp::default();
+    failing.detect_controller(Some(main_device)).unwrap();
+    failing.accept(Event::Error("Could not read GULI.TXT".into()));
+    assert_eq!(failing.view().page, Page::Failed);
+    assert!(failing.detect_controller(Some(main_device)).is_none());
+    assert!(failing.detect_controller(None).is_none());
+    assert!(failing.detect_controller(Some(main_device)).is_some());
+
+    // Pending restart verification and uncertain recovery holds block auto-detection.
+    let mut waiting = pending();
+    assert!(!waiting.can_auto_detect());
+    assert!(waiting.detect_controller(Some(main_device)).is_none());
+
+    let mut held = ready();
+    held.start().unwrap();
+    assert!(!held.can_auto_detect());
+    assert!(held.detect_controller(Some(main_device)).is_none());
+    held.accept(Event::Transferred {
+        record: "attempt.jsonl".into(),
+        result: attempt(Outcome::OutcomeUnknown),
+    });
+    assert!(!held.can_auto_detect());
+    assert!(held.detect_controller(Some(main_device)).is_none());
+}

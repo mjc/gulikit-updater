@@ -1473,3 +1473,56 @@ fn transfer_worker_failure_before_progress_disables_all_device_actions() {
     click(&app.ui, "Inspect controller");
     assert!(app.work.try_recv().is_err());
 }
+
+#[test]
+fn desktop_auto_detects_plugged_in_controller_and_handles_disconnect() {
+    use super::live_ui::DetectionEvent;
+    use gulikit_ui::live::{DetectedController, Event, Work};
+    use gulikit_updater::updater::Attachment;
+    use std::sync::{Arc, atomic::AtomicBool, mpsc};
+
+    init_backend();
+    let (requests, work) = mpsc::channel();
+    let (events_tx, events_rx) = mpsc::channel();
+    let (detect_tx, detect_rx) = mpsc::channel();
+    let (ui, _timer) = super::live_ui::create_mode_with_auto_detect(
+        requests,
+        events_rx,
+        Arc::new(AtomicBool::new(false)),
+        detect_rx,
+    )
+    .unwrap();
+    layout(&ui);
+    assert_eq!(ui.get_state().page, Page::Connect);
+    assert!(work.try_recv().is_err());
+
+    detect_tx
+        .send(DetectionEvent::Attached(DetectedController {
+            component: Component::Main,
+            attachment: Attachment::from(&live_fixtures::inspection().target),
+        }))
+        .unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+    layout(&ui);
+    assert!(matches!(
+        work.try_recv().unwrap(),
+        Work::Inspect {
+            component: Component::Main,
+            confirmed: false,
+        }
+    ));
+
+    events_tx
+        .send(Event::Inspected(live_fixtures::inspection()))
+        .unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+    layout(&ui);
+    assert_eq!(ui.get_state().page, Page::Ready);
+    assert!(ui.get_state().connected);
+
+    detect_tx.send(DetectionEvent::Detached).unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+    layout(&ui);
+    assert_eq!(ui.get_state().page, Page::Connect);
+    assert!(!ui.get_state().connected);
+}

@@ -10,6 +10,12 @@ use gulikit_updater::updater::{
 };
 use std::{borrow::Cow, path::PathBuf};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetectedController {
+    pub component: Component,
+    pub attachment: Attachment,
+}
+
 #[derive(Debug)]
 pub enum Work {
     Inspect {
@@ -133,6 +139,7 @@ pub struct LiveApp {
     progress: Progress,
     retry_block: Option<RetryBlock>,
     connected: bool,
+    last_auto_detected: Option<DetectedController>,
     notice: String,
     log: Vec<String>,
 }
@@ -156,6 +163,7 @@ impl Default for LiveApp {
             },
             retry_block: None,
             connected: false,
+            last_auto_detected: None,
             notice: String::new(),
             log: vec![],
         }
@@ -173,6 +181,70 @@ impl LiveApp {
     #[must_use]
     pub fn is_busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Whether passive USB discovery may run without interfering with active
+    /// work, pending restart verification, or a recovery hold.
+    #[must_use]
+    pub fn can_auto_detect(&self) -> bool {
+        self.pending.is_none()
+            && self.retry_block.is_none()
+            && !self.has_unverified_receipt()
+            && matches!(self.page, Page::Connect | Page::Ready | Page::Failed)
+    }
+
+    /// React to a passive discovery observation for an unambiguous update-mode
+    /// controller. Emits `Work::Inspect` only once per observed attachment.
+    pub fn detect_controller(&mut self, detected: Option<DetectedController>) -> Option<Work> {
+        if !self.can_auto_detect() {
+            return None;
+        }
+        let Some(detected) = detected else {
+            self.last_auto_detected = None;
+            if self.connected && self.page == Page::Ready {
+                self.connected = false;
+                self.confirmed = false;
+                self.attachment = None;
+                self.versions = [None, None];
+                self.policy = VersionPolicy::UpgradeOnly;
+                if self.package.is_none() {
+                    self.page = Page::Connect;
+                    self.notice = "Controller disconnected.".into();
+                } else {
+                    self.notice =
+                        "Controller disconnected. Connect the controller in update mode.".into();
+                }
+            }
+            return None;
+        };
+        if self.last_auto_detected == Some(detected) {
+            return None;
+        }
+        if self.connected && self.attachment == Some(detected.attachment) {
+            self.last_auto_detected = Some(detected);
+            return None;
+        }
+        if detected.component != self.component {
+            if self.package.is_some() || self.connected {
+                return None;
+            }
+            self.component = detected.component;
+            self.policy = VersionPolicy::UpgradeOnly;
+            self.confirmed = false;
+            self.receipt = None;
+            self.same_controller = false;
+            self.attachment = None;
+            self.versions = [None, None];
+            self.connected = false;
+            self.progress = Progress {
+                submitted: 0,
+                confirmed: 0,
+                total: 0,
+            };
+            self.page = Page::Connect;
+        }
+        self.last_auto_detected = Some(detected);
+        self.connect()
     }
 
     pub fn confirm_model(&mut self, confirmed: bool) {
@@ -508,6 +580,10 @@ impl LiveApp {
             self.versions = [None, None];
         }
         self.attachment = Some(attachment);
+        self.last_auto_detected = Some(DetectedController {
+            component: inspection.component,
+            attachment,
+        });
         self.notice = inspection.cleanup_errors.join("\n");
         self.log.push(format!(
             "{}: {}\n{}",

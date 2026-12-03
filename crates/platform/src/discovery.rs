@@ -77,12 +77,65 @@ impl NativeCandidate {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetectedAttachment {
+    pub component: Component,
+    pub ancestor: u64,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoDetectSnapshot {
+    None,
+    Ready(DetectedAttachment),
+    MountingMain,
+    Ambiguous,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Snapshot {
     pub candidates: Vec<NativeCandidate>,
     pub incomplete: Vec<String>,
 }
 impl Snapshot {
+    /// Classify a read-only discovery snapshot for passive UI auto-detection.
+    ///
+    /// Only a single, unambiguous candidate with known update-mode USB IDs is
+    /// eligible for automatic inspection; incomplete or multi-device snapshots
+    /// stay manual.
+    #[must_use]
+    pub fn auto_detect(&self) -> AutoDetectSnapshot {
+        if !self.incomplete.is_empty() {
+            return AutoDetectSnapshot::Ambiguous;
+        }
+        match self.candidates.as_slice() {
+            [] => AutoDetectSnapshot::None,
+            [candidate] => {
+                if candidate.has_known_usb_ids(Component::Main) {
+                    if candidate.main_volume_candidate && candidate.mount.is_some() {
+                        AutoDetectSnapshot::Ready(DetectedAttachment {
+                            component: Component::Main,
+                            ancestor: candidate.ancestor,
+                            generation: candidate.generation,
+                        })
+                    } else {
+                        AutoDetectSnapshot::MountingMain
+                    }
+                } else if candidate.has_known_usb_ids(Component::Bluetooth)
+                    && candidate.bluetooth_transport_candidate
+                {
+                    AutoDetectSnapshot::Ready(DetectedAttachment {
+                        component: Component::Bluetooth,
+                        ancestor: candidate.ancestor,
+                        generation: candidate.generation,
+                    })
+                } else {
+                    AutoDetectSnapshot::Ambiguous
+                }
+            }
+            _ => AutoDetectSnapshot::Ambiguous,
+        }
+    }
     ///
     /// # Errors
     ///
@@ -244,5 +297,91 @@ mod tests {
         snapshot.candidates[0].disks[0].writable = false;
         snapshot.candidates[0].storage_identities[0].entry = 3;
         assert_ne!(snapshot.select(true, Component::Main).unwrap(), original);
+    }
+
+    #[test]
+    fn auto_detect_classifies_ready_mounting_empty_and_ambiguous_snapshots() {
+        let empty = Snapshot {
+            candidates: vec![],
+            incomplete: vec![],
+        };
+        assert_eq!(empty.auto_detect(), AutoDetectSnapshot::None);
+
+        let mut main = NativeCandidate {
+            ancestor: 10,
+            generation: 10,
+            main_volume_candidate: true,
+            bluetooth_transport_candidate: false,
+            observed_profile: true,
+            conflicting_model: false,
+            usb: Some(UsbIdentity::for_update_mode(Component::Main)),
+            storage_identities: vec![],
+            disks: vec![],
+            mount: None,
+        };
+        assert_eq!(
+            Snapshot {
+                candidates: vec![main.clone()],
+                incomplete: vec![],
+            }
+            .auto_detect(),
+            AutoDetectSnapshot::MountingMain
+        );
+
+        main.mount = Some(PathBuf::from("/Volumes/GuliKit"));
+        assert_eq!(
+            Snapshot {
+                candidates: vec![main.clone()],
+                incomplete: vec![],
+            }
+            .auto_detect(),
+            AutoDetectSnapshot::Ready(DetectedAttachment {
+                component: Component::Main,
+                ancestor: 10,
+                generation: 10,
+            })
+        );
+
+        let bt = NativeCandidate {
+            ancestor: 20,
+            generation: 20,
+            main_volume_candidate: false,
+            bluetooth_transport_candidate: true,
+            observed_profile: true,
+            conflicting_model: false,
+            usb: Some(UsbIdentity::for_update_mode(Component::Bluetooth)),
+            storage_identities: vec![],
+            disks: vec![],
+            mount: None,
+        };
+        assert_eq!(
+            Snapshot {
+                candidates: vec![bt.clone()],
+                incomplete: vec![],
+            }
+            .auto_detect(),
+            AutoDetectSnapshot::Ready(DetectedAttachment {
+                component: Component::Bluetooth,
+                ancestor: 20,
+                generation: 20,
+            })
+        );
+
+        assert_eq!(
+            Snapshot {
+                candidates: vec![main.clone(), bt],
+                incomplete: vec![],
+            }
+            .auto_detect(),
+            AutoDetectSnapshot::Ambiguous
+        );
+        assert_eq!(
+            Snapshot {
+                candidates: vec![main],
+                incomplete: vec!["USB properties unavailable".into()],
+            }
+            .auto_detect(),
+            AutoDetectSnapshot::Ambiguous
+        );
     }
 }

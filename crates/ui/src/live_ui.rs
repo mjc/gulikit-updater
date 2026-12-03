@@ -5,7 +5,7 @@ use gulikit_ui::{
     archive::{ArchiveBrowser, ArchiveEvent, ArchiveView, cache_directory},
     archive_package::DownloadInspection,
     backend::{NATIVE_UPDATE_SUPPORTED, NATIVE_UPDATE_UNAVAILABLE},
-    live::{Event, LiveApp, Work},
+    live::{DetectedController, Event, LiveApp, Work},
 };
 use slint::ComponentHandle;
 use std::{
@@ -19,14 +19,224 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DetectionEvent {
+    Attached(DetectedController),
+    Detached,
+}
+
+impl DetectionEvent {
+    const fn as_option(self) -> Option<DetectedController> {
+        match self {
+            Self::Attached(controller) => Some(controller),
+            Self::Detached => None,
+        }
+    }
+}
+
+struct AutoDetector {
+    events: Option<Receiver<DetectionEvent>>,
+    allowed: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    #[cfg(target_os = "macos")]
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AutoDetector {
+    fn disabled() -> Self {
+        Self {
+            events: None,
+            allowed: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "macos")]
+            stop: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
+            #[cfg(target_os = "macos")]
+            handle: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_receiver(events: Receiver<DetectionEvent>) -> Self {
+        Self {
+            events: Some(events),
+            allowed: Arc::new(AtomicBool::new(true)),
+            #[cfg(target_os = "macos")]
+            stop: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
+            #[cfg(target_os = "macos")]
+            handle: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn spawn_native() -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let thread_allowed = allowed.clone();
+        let thread_stop = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("gulikit-usb-detect".into())
+            .spawn(move || watch_macos_usb(&sender, &thread_allowed, &thread_stop))
+            .ok();
+        Self {
+            events: handle.as_ref().map(|_| receiver),
+            allowed,
+            stop,
+            handle,
+        }
+    }
+
+    fn set_allowed(&self, allowed: bool) {
+        self.allowed.store(allowed, Ordering::Release);
+    }
+
+    fn try_recv(&self) -> Option<DetectionEvent> {
+        self.events.as_ref()?.try_recv().ok()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AutoDetector {
+    fn drop(&mut self) {
+        let (lock, signal) = &*self.stop;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        signal.notify_all();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn watch_macos_usb(
+    sender: &Sender<DetectionEvent>,
+    allowed: &AtomicBool,
+    stop: &(std::sync::Mutex<bool>, std::sync::Condvar),
+) {
+    use gulikit_platform::discovery::AutoDetectSnapshot;
+
+    let watch = gulikit_platform::macos::TopologyWatch::open().ok();
+    let mut last_epoch: Option<u64> = None;
+    let mut mounting_retries = 0_u8;
+    let mut last_sent: Option<DetectionEvent> = None;
+
+    loop {
+        if allowed.load(Ordering::Acquire) {
+            let current_epoch = watch
+                .as_ref()
+                .map(gulikit_platform::macos::TopologyWatch::epoch);
+            let should_scan = match (last_epoch, current_epoch) {
+                (None, _) | (Some(_), None) => true,
+                (Some(previous), Some(current)) => previous != current || mounting_retries > 0,
+            };
+            if should_scan {
+                last_epoch = current_epoch;
+                if let Ok(snapshot) = gulikit_platform::macos::discover() {
+                    match snapshot.auto_detect() {
+                        AutoDetectSnapshot::None => {
+                            mounting_retries = 0;
+                            if last_sent != Some(DetectionEvent::Detached) {
+                                last_sent = Some(DetectionEvent::Detached);
+                                if sender.send(DetectionEvent::Detached).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        AutoDetectSnapshot::MountingMain => {
+                            mounting_retries = if mounting_retries == 0 {
+                                25
+                            } else {
+                                mounting_retries - 1
+                            };
+                        }
+                        AutoDetectSnapshot::Ready(attachment) => {
+                            mounting_retries = 0;
+                            let detected = DetectionEvent::Attached(DetectedController {
+                                component: attachment.component,
+                                attachment: gulikit_updater::updater::Attachment {
+                                    ancestor: attachment.ancestor,
+                                    generation: attachment.generation,
+                                },
+                            });
+                            if last_sent != Some(detected) {
+                                last_sent = Some(detected);
+                                if sender.send(detected).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        AutoDetectSnapshot::Ambiguous => {
+                            mounting_retries = 0;
+                        }
+                    }
+                }
+            }
+        }
+        let delay = if mounting_retries > 0 {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(200)
+        };
+        let (lock, signal) = stop;
+        let guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard {
+            return;
+        }
+        let (guard, _) = signal
+            .wait_timeout(guard, delay)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard {
+            return;
+        }
+    }
+}
+
 struct Driver {
     app: LiveApp,
     archive: ArchiveBrowser,
+    auto_detect: AutoDetector,
     requests: Sender<Work>,
     cancelled: Arc<AtomicBool>,
 }
 
 impl Driver {
+    fn sync_auto_detect_gate(&self) {
+        self.auto_detect.set_allowed(self.app.can_auto_detect());
+    }
+
+    fn receive_auto_detect(&mut self) -> bool {
+        let mut latest = None;
+        while let Some(observation) = self.auto_detect.try_recv() {
+            latest = Some(observation);
+        }
+        let Some(observation) = latest else {
+            return false;
+        };
+        let previous = {
+            let view = self.app.view();
+            (view.component, view.connected, view.page)
+        };
+        if let Some(work) = self.app.detect_controller(observation.as_option()) {
+            let current_component = self.app.view().component;
+            if current_component != previous.0 {
+                self.archive.set_component(current_component);
+            }
+            self.cancelled.store(false, Ordering::Release);
+            if self.requests.send(work).is_err() {
+                self.app.accept(Event::Error(
+                    "Updater worker ended. Restart the application.".into(),
+                ));
+            }
+            return true;
+        }
+        let view = self.app.view();
+        (view.component, view.connected, view.page) != previous
+    }
+
     fn receive_events(&mut self, events: &Receiver<Event>) -> bool {
         let mut changed = false;
         loop {
@@ -254,6 +464,7 @@ fn act(
             }
         }
         present(&ui, &driver.app, &driver.archive);
+        driver.sync_auto_detect_gate();
     }
 }
 
@@ -424,9 +635,26 @@ pub fn create_mode(
     demo: bool,
 ) -> Result<(AppWindow, slint::Timer), slint::PlatformError> {
     let (archive, archive_events) = ArchiveBrowser::spawn(cache_directory(), !demo && !cfg!(test));
-    create_mode_with_archive(requests, events, cancelled, demo, archive, archive_events)
+    #[cfg(target_os = "macos")]
+    let auto_detect = if !demo && !cfg!(test) {
+        AutoDetector::spawn_native()
+    } else {
+        AutoDetector::disabled()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let auto_detect = AutoDetector::disabled();
+    create_mode_inner(
+        requests,
+        events,
+        cancelled,
+        demo,
+        archive,
+        archive_events,
+        auto_detect,
+    )
 }
 
+#[cfg(test)]
 pub(super) fn create_mode_with_archive(
     requests: Sender<Work>,
     events: Receiver<Event>,
@@ -434,6 +662,45 @@ pub(super) fn create_mode_with_archive(
     demo: bool,
     archive: ArchiveBrowser,
     archive_events: Receiver<ArchiveEvent>,
+) -> Result<(AppWindow, slint::Timer), slint::PlatformError> {
+    create_mode_inner(
+        requests,
+        events,
+        cancelled,
+        demo,
+        archive,
+        archive_events,
+        AutoDetector::disabled(),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn create_mode_with_auto_detect(
+    requests: Sender<Work>,
+    events: Receiver<Event>,
+    cancelled: Arc<AtomicBool>,
+    auto_detect: Receiver<DetectionEvent>,
+) -> Result<(AppWindow, slint::Timer), slint::PlatformError> {
+    let (archive, archive_events) = ArchiveBrowser::spawn(cache_directory(), false);
+    create_mode_inner(
+        requests,
+        events,
+        cancelled,
+        false,
+        archive,
+        archive_events,
+        AutoDetector::from_receiver(auto_detect),
+    )
+}
+
+fn create_mode_inner(
+    requests: Sender<Work>,
+    events: Receiver<Event>,
+    cancelled: Arc<AtomicBool>,
+    demo: bool,
+    archive: ArchiveBrowser,
+    archive_events: Receiver<ArchiveEvent>,
+    auto_detect: AutoDetector,
 ) -> Result<(AppWindow, slint::Timer), slint::PlatformError> {
     let ui = AppWindow::new()?;
     // Native widgets must use the same light palette as the fixed app surfaces.
@@ -443,10 +710,12 @@ pub(super) fn create_mode_with_archive(
     let driver = Rc::new(RefCell::new(Driver {
         app: LiveApp::default(),
         archive,
+        auto_detect,
         requests,
         cancelled,
     }));
     present(&ui, &driver.borrow().app, &driver.borrow().archive);
+    driver.borrow().sync_auto_detect_gate();
     bind_actions(&ui, &driver, demo);
     super::changelog_ui::bind(&ui);
     let closing = Rc::new(Cell::new(false));
@@ -474,8 +743,10 @@ pub(super) fn create_mode_with_archive(
             let mut driver = driver.borrow_mut();
             let op_changed = driver.receive_events(&events);
             let archive_changed = driver.receive_archive_events(&archive_events);
-            if op_changed || archive_changed {
+            let detected_changed = driver.receive_auto_detect();
+            if op_changed || archive_changed || detected_changed {
                 present(&ui, &driver.app, &driver.archive);
+                driver.sync_auto_detect_gate();
             }
             if closing.get() && !driver.app.is_busy() {
                 let _ = ui.hide();

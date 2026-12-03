@@ -168,6 +168,27 @@ impl Drop for Watch {
     }
 }
 
+/// Passive USB topology change counter backed by `IOKit` notifications.
+pub struct TopologyWatch(Watch);
+
+impl TopologyWatch {
+    /// Start watching USB device arrivals and removals.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the macOS `IOKit` notification port cannot be created.
+    pub fn open() -> Result<Self, String> {
+        Watch::new().map(Self)
+    }
+
+    /// Current monotonic count of observed USB arrivals and removals.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        // SAFETY: `self.0.ptr` is owned by `Watch` and valid until `Drop`.
+        unsafe { gu_watch_epoch(self.0.ptr.as_ptr()) }
+    }
+}
+
 /// Owns one updater-wide process lock and the physical USB attachment watcher.
 /// Unknown future bootloader identities are outside this build's discovery coverage.
 pub struct Session {
