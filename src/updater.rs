@@ -579,12 +579,29 @@ pub fn execute_raw(
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = (cancelled, progress);
-        if matches!(request, Request::Devices) {
-            let discovery = gulikit_platform::linux_sysfs::discover()?;
-            return Ok(devices_response(&discovery));
+        let _ = progress;
+        match request {
+            Request::Devices => {
+                let discovery = gulikit_platform::linux_sysfs::discover()?;
+                Ok(devices_response(&discovery))
+            }
+            Request::Probe {
+                component: Component::Main,
+                confirm_ns39,
+            } => {
+                if cancelled() {
+                    return Err("Cancelled before device inspection".into());
+                }
+                let (target, raw) = gulikit_platform::linux_sysfs::probe_main(confirm_ns39)?;
+                let version = gulikit_core::version::MainVersion::parse(&raw)
+                    .map_err(|error| error.to_string())?;
+                Ok(main_probe_response(&target, &raw, &version.to_string()))
+            }
+            _ => Err(
+                "Native device updates currently support macOS only; read-only discovery, Main version probe, and package inspection work on Linux"
+                    .into(),
+            ),
         }
-        Err("Native device updates currently support macOS only; read-only discovery and package inspection work on Linux".into())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -598,6 +615,19 @@ fn devices_response(discovery: &Snapshot) -> serde_json::Value {
     serde_json::json!({
         "discovery": discovery,
         "coverage": "Observed GuliKit update profiles and correlated GuliKit volumes. Put only one device in update mode; future unknown identities may not be recognized."
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn main_probe_response(target: &NativeCandidate, raw: &[u8], version: &str) -> serde_json::Value {
+    serde_json::json!({
+        "component": Component::Main,
+        "installed_version": version,
+        "raw_version_bytes": raw,
+        "qualified_bot_lun": serde_json::Value::Null,
+        "cleanup_errors": [],
+        "target": target,
+        "identity_provenance": IDENTITY_PROVENANCE
     })
 }
 #[cfg(target_os = "macos")]
@@ -1077,6 +1107,38 @@ mod tests {
             Reply::Devices(devices) => {
                 assert_eq!(devices.discovery.candidates, Vec::<NativeCandidate>::new());
                 assert_eq!(devices.discovery.incomplete, Vec::<String>::new());
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn main_probe_response_decodes_to_inspection_reply() {
+        let target = NativeCandidate {
+            ancestor: 10,
+            generation: 20,
+            main_volume_candidate: true,
+            bluetooth_transport_candidate: false,
+            observed_profile: true,
+            conflicting_model: false,
+            usb: Some(gulikit_platform::discovery::UsbIdentity::for_update_mode(
+                Component::Main,
+            )),
+            storage_identities: Vec::new(),
+            disks: Vec::new(),
+            mount: Some(PathBuf::from("/media/user/GuliKit")),
+        };
+        let raw = b"www.gulikit.com \r\nversion 5.9";
+        let value = main_probe_response(&target, raw, "5.9");
+        match ReplyContext::Inspection(Component::Main)
+            .decode(value)
+            .unwrap()
+        {
+            Reply::Inspection(inspection) => {
+                assert_eq!(inspection.component, Component::Main);
+                assert_eq!(inspection.installed_version, "5.9");
+                assert_eq!(inspection.raw_version_bytes, raw);
+                assert_eq!(inspection.target, target);
             }
             other => panic!("unexpected reply: {other:?}"),
         }

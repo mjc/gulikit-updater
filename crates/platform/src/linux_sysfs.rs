@@ -276,6 +276,53 @@ pub fn discover_usb_observations_with_mounts(
     Ok(observations)
 }
 
+/// Perform a read-only Main update-mode inspection (`GULI.TXT`) on Linux using
+/// `/sys/bus/usb/devices` and `/proc/mounts`.
+///
+/// # Errors
+///
+/// Returns an error if discovery fails, selection is ambiguous or unconfirmed,
+/// no mounted Main volume is available, the attachment changes during readback,
+/// or `GULI.TXT` cannot be safely read.
+#[cfg(unix)]
+pub fn probe_main(confirm_ns39: bool) -> Result<(NativeCandidate, Vec<u8>), String> {
+    probe_main_at(
+        Path::new(DEFAULT_USB_SYSFS_ROOT),
+        Path::new(DEFAULT_PROC_MOUNTS),
+        confirm_ns39,
+    )
+}
+
+/// Perform a read-only Main update-mode inspection (`GULI.TXT`) against the
+/// supplied sysfs USB root and mounts file.
+///
+/// # Errors
+///
+/// Returns an error if discovery fails, selection is ambiguous or unconfirmed,
+/// no mounted Main volume is available, the attachment changes during readback,
+/// or `GULI.TXT` cannot be safely read.
+#[cfg(unix)]
+pub fn probe_main_at(
+    usb_root: &Path,
+    mounts_path: &Path,
+    confirm_ns39: bool,
+) -> Result<(NativeCandidate, Vec<u8>), String> {
+    let snapshot = discover_at(usb_root, mounts_path)?;
+    let target = snapshot.select(confirm_ns39, Component::Main)?;
+    let mount = target
+        .mount
+        .as_deref()
+        .ok_or_else(|| "Selected Main candidate has no mounted volume".to_owned())?;
+    let volume = crate::volume::Volume::open(mount)?;
+    let rechecked = discover_at(usb_root, mounts_path)?.select(true, Component::Main)?;
+    if rechecked.ancestor != target.ancestor || rechecked.generation != target.generation {
+        return Err("Main volume attachment changed during inspection".to_owned());
+    }
+    let raw = volume.read_version()?;
+    volume.check_root()?;
+    Ok((target, raw))
+}
+
 /// Least-privilege Linux `udev` setup guidance for `GuliKit` NS39 update modes.
 #[must_use]
 pub const fn permission_guidance(component: Component) -> &'static str {
@@ -1367,5 +1414,58 @@ proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
             }
             other => panic!("expected Single Exact ns35, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_main_at_reads_guli_txt_from_correlated_mount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usb_root = tmp.path().join("usb");
+        let mount_dir = tmp.path().join("GuliKit");
+        fs::create_dir_all(&mount_dir).unwrap();
+        fs::write(
+            mount_dir.join("GULI.TXT"),
+            b"www.gulikit.com \r\nversion 5.9",
+        )
+        .unwrap();
+
+        let dev = create_usb_device(
+            &usb_root,
+            &UsbFixture {
+                dir_name: "1-2",
+                vid: "34d3",
+                pid: "1100",
+                busnum: "1",
+                devnum: "7",
+                devpath: "2",
+                manufacturer: Some("GuliKit"),
+                product: Some("NS39 Controller"),
+                config_value: Some("1"),
+            },
+        );
+        let iface = add_bot_interface(&dev, "1-2:1.0");
+        let lun = add_scsi_lun(
+            &iface,
+            "host0",
+            "target0:0:0",
+            "0:0:0:0",
+            "GuliKit",
+            "Updater",
+            "1.00",
+        );
+        let sda1 = lun.join("block/sda/sda1");
+        write_attr(&sda1, "partition", "1");
+        write_attr(&sda1, "ro", "0");
+
+        let mount_line = format!(
+            "/dev/sda1 {} vfat rw,nosuid,nodev 0 0\n",
+            mount_dir.display()
+        );
+        let mounts_path = write_mounts(tmp.path(), &mount_line);
+
+        let (target, raw) = probe_main_at(&usb_root, &mounts_path, true).unwrap();
+        assert_eq!(target.mount.as_deref(), Some(mount_dir.as_path()));
+        let parsed = gulikit_core::version::MainVersion::parse(&raw).unwrap();
+        assert_eq!(parsed.to_string(), "5.9");
     }
 }
