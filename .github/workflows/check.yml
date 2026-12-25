@@ -18,7 +18,7 @@ jobs:
         with:
           name: devenv
       - name: Check formatting with the pinned environment
-        run: nix run github:cachix/devenv/b904dcb51fe48c30db250038241507f60752f222 -- shell -- treefmt --fail-on-change --no-cache
+        run: nix run github:cachix/devenv/2653c61e7f4e8075956c8f01af3bb7ccb76d61e7 -- shell -- treefmt --fail-on-change --no-cache
   rust:
     name: Rust (${{ matrix.os }})
     env:
