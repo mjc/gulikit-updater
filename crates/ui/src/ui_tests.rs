@@ -353,12 +353,13 @@ fn native_record_control_matches_platform_verification_support() {
 #[test]
 fn native_ready_enables_updates_only_on_supported_platforms() {
     let app = LiveHarness::new();
+    let supported = gulikit_ui::backend::NATIVE_UPDATE_SUPPORTED;
     app.prepare_main();
     assert_eq!(app.ui.get_state().page, Page::Ready);
-    assert_eq!(app.ui.get_state().can_update, cfg!(target_os = "macos"));
-    assert_eq!(app.ui.get_primary_enabled(), cfg!(target_os = "macos"));
+    assert_eq!(app.ui.get_state().can_update, supported);
+    assert_eq!(app.ui.get_primary_enabled(), supported);
     click(&app.ui, "Update to 5.9");
-    if cfg!(target_os = "macos") {
+    if supported {
         assert!(matches!(
             app.work.try_recv().unwrap(),
             gulikit_ui::live::Work::Update { .. }
@@ -372,9 +373,10 @@ fn native_ready_enables_updates_only_on_supported_platforms() {
 #[test]
 fn native_primary_callback_dispatches_only_on_supported_platforms() {
     let app = LiveHarness::new();
+    let supported = gulikit_ui::backend::NATIVE_UPDATE_SUPPORTED;
     app.prepare_main();
     app.ui.invoke_primary_action();
-    if cfg!(target_os = "macos") {
+    if supported {
         assert!(matches!(
             app.work.try_recv().unwrap(),
             gulikit_ui::live::Work::Update { .. }
@@ -388,7 +390,7 @@ fn native_primary_callback_dispatches_only_on_supported_platforms() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[test]
 fn loaded_pending_receipt_disables_record_replacement_in_native_controls() {
     use gulikit_core::update::Outcome;
@@ -411,7 +413,7 @@ fn loaded_pending_receipt_disables_record_replacement_in_native_controls() {
     assert!(app.work.try_recv().is_err());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[test]
 fn recovery_hold_hides_connection_troubleshooting_advice() {
     use gulikit_core::update::Outcome;
@@ -610,7 +612,7 @@ impl LiveHarness {
             info: live_fixtures::package(),
         });
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn open_record(&self, result: gulikit_updater::updater::Attempt) {
         use gulikit_ui::live::{Event, Work};
         click(&self.ui, "Open record…");
@@ -1355,7 +1357,7 @@ fn archive_historical_download_offers_an_accessible_one_attempt_downgrade_contro
     layout(&app.ui);
     assert!(app.ui.get_allow_downgrade());
 
-    if cfg!(target_os = "macos") {
+    if gulikit_ui::backend::NATIVE_UPDATE_SUPPORTED {
         assert!(app.ui.get_primary_enabled());
         app.ui.invoke_primary_action();
         let gulikit_ui::live::Work::Update {
@@ -1667,12 +1669,12 @@ fn untested_products_enable_update_with_unknown_installed_or_local_version() {
         });
         assert_eq!(
             app.ui.get_state().can_update,
-            cfg!(target_os = "macos"),
+            gulikit_ui::backend::NATIVE_UPDATE_SUPPORTED,
             "{id}"
         );
         assert_eq!(
             app.ui.get_primary_enabled(),
-            cfg!(target_os = "macos"),
+            gulikit_ui::backend::NATIVE_UPDATE_SUPPORTED,
             "{id}"
         );
         assert_eq!(app.ui.get_state().target, target_version, "{id}");

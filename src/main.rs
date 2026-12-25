@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use gulikit_core::{
     identity::{
         CatalogEntry, ComponentSpec, DeviceCatalog, DeviceIdentification, FlashSupport,
-        IdentificationReport, ProductCategory, UpdateTransport,
+        IdentificationReport, ProductCategory,
     },
     package::{Component, Model, VerifiedPackage, catalog},
     profile::ComponentKind,
@@ -832,7 +832,7 @@ fn run_update_command(
     #[cfg(target_os = "macos")]
     if let Some(resolved) = resolved.as_ref()
         && !resolved.hardware_verified
-        && resolved.spec.transport == UpdateTransport::MassStorageVolume
+        && resolved.spec.transport == gulikit_core::identity::UpdateTransport::MassStorageVolume
     {
         let result = supervise_untested_update(
             path.clone(),

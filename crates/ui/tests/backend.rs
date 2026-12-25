@@ -334,9 +334,9 @@ fn native_backend_accepts_untested_products_and_local_packages() {
     assert!(inspect_selected_package_for_product(&exe_path, ns38, Component::Main).is_err());
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[test]
-fn ns35_switch_2_dock_is_refused_on_non_macos_hosts() {
+fn ns35_switch_2_dock_is_refused_on_unsupported_hosts() {
     let ns35 = gulikit_core::identity::DeviceCatalog::shared()
         .get("ns35")
         .unwrap();

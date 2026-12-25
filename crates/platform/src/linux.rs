@@ -810,10 +810,7 @@ impl LinuxNs35Port {
 
     fn execute_control(
         &self,
-        request_type: u8,
-        request: u8,
-        value: u16,
-        index: u16,
+        setup: ControlSetup,
         buf: &mut [u8],
         timeout: Duration,
         allow_eintr_retry: bool,
@@ -842,10 +839,10 @@ impl LinuxNs35Port {
                 left
             };
             let mut ctrl = UsbDevFsCtrlTransfer::build(
-                request_type,
-                request,
-                value,
-                index,
+                setup.request_type,
+                setup.request,
+                setup.value,
+                setup.index,
                 buf.as_mut_ptr().cast(),
                 buf.len(),
                 remaining,
@@ -898,6 +895,14 @@ impl LinuxNs35Port {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ControlSetup {
+    request_type: u8,
+    request: u8,
+    value: u16,
+    index: u16,
+}
+
 impl Drop for LinuxNs35Port {
     fn drop(&mut self) {
         self.close();
@@ -918,10 +923,12 @@ impl Ns35Port for LinuxNs35Port {
         let is_restart =
             request == RESTART.request && value == RESTART.value && index == RESTART.index;
         self.execute_control(
-            request_type,
-            request,
-            value,
-            index,
+            ControlSetup {
+                request_type,
+                request,
+                value,
+                index,
+            },
             buf,
             timeout,
             !is_restart,
@@ -941,10 +948,12 @@ impl Ns35Port for LinuxNs35Port {
         // Never retry OUT transfers on ETIMEDOUT or EINTR (strict NS35 chunk invariant).
         let mut buf = data.to_vec();
         self.execute_control(
-            request_type,
-            request,
-            value,
-            index,
+            ControlSetup {
+                request_type,
+                request,
+                value,
+                index,
+            },
             &mut buf,
             timeout,
             false,
