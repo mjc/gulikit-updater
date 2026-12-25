@@ -5,18 +5,23 @@ use super::{
 };
 use gulikit_core::{
     identity::{ComponentSpec, DeviceCatalog, UpdateTransport},
+    ns35::{NS35_BOOTLOADER_VID_PID, Ns35Error},
     package::Component,
     profile::ComponentKind,
     update::{
-        BluetoothPort, MainPort, TransferRecord, Verification, update_bluetooth_with_progress,
-        update_main_untested_with_progress, update_main_with_progress, verify_restart,
+        BluetoothPort, MainPort, Outcome, TransferRecord, Verification,
+        update_bluetooth_with_progress, update_main_untested_with_progress,
+        update_main_with_progress, verify_restart,
     },
     version::{MainVersion, VersionDecision, bluetooth_info},
 };
 use gulikit_platform::journal::{
-    ReceiptOwner, Recorded, finalize_record, finalize_record_for_owner, write_event,
+    ReceiptOwner, Recorded, create_host_record, finalize_record, finalize_record_for_owner,
+    write_event,
 };
-use gulikit_platform::macos::{GuliTxtReadError, Session, discover};
+use gulikit_platform::macos::{
+    GuliTxtReadError, MacOsNs35Port, Ns35Candidate, Session, discover, discover_ns35,
+};
 use serde_json::Value;
 use serde_json::json;
 
@@ -80,8 +85,12 @@ fn enforce_transport(
 ) -> Result<(), String> {
     let effective_mass_storage = component == Component::Main || mass_storage_override;
     match spec.transport {
-        UpdateTransport::VendorUsbControl => Err(format!(
-            "{} uses USB EP0 control transfers (343C:0000 / 1F29:0000), not a mass-storage drive or Bluetooth SCSI updater",
+        UpdateTransport::VendorUsbControl if mass_storage_override => Err(format!(
+            "{} uses USB EP0 control transfers (343C:0000 / 1F29:0000), not a mass-storage drive",
+            spec.component
+        )),
+        UpdateTransport::VendorUsbControl if component != Component::Main => Err(format!(
+            "{} uses USB EP0 control transfers (343C:0000 / 1F29:0000), not Bluetooth SCSI BOT",
             spec.component
         )),
         UpdateTransport::MassStorageVolume if !effective_mass_storage => Err(format!(
@@ -92,8 +101,354 @@ fn enforce_transport(
             "{} uses Vendor SCSI BOT (8087:1024), not a mass-storage update volume",
             spec.component
         )),
-        UpdateTransport::MassStorageVolume | UpdateTransport::VendorScsiBot => Ok(()),
+        UpdateTransport::VendorUsbControl
+        | UpdateTransport::MassStorageVolume
+        | UpdateTransport::VendorScsiBot => Ok(()),
     }
+}
+
+fn select_single_ns35(
+    candidates: &[Ns35Candidate],
+    expected_attachment: Option<super::super::Attachment>,
+) -> Result<Ns35Candidate, String> {
+    let candidate = match candidates {
+        [] => {
+            return Err(
+                "No Switch 2 Dock (NS35) found on USB (expected 343C:0000 or 1F29:0000). Connect a USB data cable to the rear AC ADAPTER USB-C port."
+                    .into(),
+            );
+        }
+        [one] => one.clone(),
+        many => {
+            return Err(format!(
+                "Found {} Switch 2 Dock (NS35) USB candidates (343C:0000 / 1F29:0000). Disconnect other docks or adapters so only one NS35 is connected.",
+                many.len()
+            ));
+        }
+    };
+    let target = candidate.to_native_candidate();
+    check_attachment(expected_attachment, &target)?;
+    Ok(candidate)
+}
+
+fn is_ns35_spec(spec: Option<&ComponentSpec>) -> bool {
+    spec.is_some_and(|spec| spec.transport == UpdateTransport::VendorUsbControl)
+}
+
+fn probe_ns35(
+    component: Component,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Value, AppError> {
+    if cancelled() {
+        return Err("Cancelled before NS35 inspection".into());
+    }
+    let _lock = gulikit_platform::lock::ProcessLock::acquire()?;
+    let candidate = select_single_ns35(&discover_ns35()?, None)?;
+    if cancelled() {
+        return Err("Cancelled before NS35 inspection".into());
+    }
+    let target = candidate.to_native_candidate();
+    let mut port = MacOsNs35Port::open(&candidate)?;
+    let version = gulikit_core::ns35::read_version(&mut port).map_err(|error| error.to_string())?;
+    drop(port);
+    Ok(json!({
+        "component": component,
+        "installed_version": version.to_string(),
+        "decision": VersionDecision::Unknown,
+        "raw_version_bytes": version.bytes.to_vec(),
+        "qualified_bot_lun": Value::Null,
+        "cleanup_errors": [],
+        "target": target,
+        "identity_provenance": super::super::IDENTITY_PROVENANCE,
+    }))
+}
+
+fn ns35_progress_bytes(written: u32, total_chunks: u32, total: usize) -> usize {
+    if written >= total_chunks {
+        return total;
+    }
+    let total_u64 = u64::try_from(total).unwrap_or(u64::MAX);
+    let scaled = total_u64.saturating_mul(u64::from(written)) / u64::from(total_chunks.max(1));
+    usize::try_from(scaled).unwrap_or(total)
+}
+
+fn execute_ns35_update(
+    package: &gulikit_core::package::VerifiedPackage,
+    record: &std::path::Path,
+    expected_attachment: Option<super::super::Attachment>,
+    policy: gulikit_core::version::VersionPolicy,
+    receipt_owner: Option<ReceiptOwner>,
+    cancelled: &mut dyn FnMut() -> bool,
+    progress: &mut dyn FnMut(gulikit_core::update::Progress),
+) -> Result<Value, AppError> {
+    if cancelled() {
+        return Err("Cancelled before NS35 update".into());
+    }
+    let _lock = gulikit_platform::lock::ProcessLock::acquire()?;
+    let candidate = select_single_ns35(&discover_ns35()?, expected_attachment)?;
+    let target = candidate.to_native_candidate();
+    let mut journal = create_host_record(record, &[]).map_err(AppError::host_io)?;
+    let mut start = json!({
+        "event": "attempt_started",
+        "schema_version": 1,
+        "version_policy": policy,
+        "target": target,
+        "package": package.info(),
+        "transport": "vendor_usb_control",
+        "identity_provenance": super::super::IDENTITY_PROVENANCE,
+        "post_restart_association": "pending; generic ASL USB ID with no unique serial",
+    });
+    if candidate.vendor == NS35_BOOTLOADER_VID_PID.0 {
+        start["bootloader_mode"] = json!(true);
+    }
+    write_event(&mut journal, &start).map_err(AppError::host_io)?;
+
+    let (expected_version, mut port) = match open_ns35_for_update(&candidate, package) {
+        Ok(opened) => opened,
+        Err(error) => {
+            let result = TransferRecord {
+                outcome: Outcome::Refused,
+                version_policy: policy,
+                error: Some(error),
+                ..TransferRecord::default()
+            };
+            return Ok(finish_ns35_attempt(
+                &mut journal,
+                &target,
+                package.info(),
+                &result,
+                receipt_owner,
+            ));
+        }
+    };
+
+    let total = package.info().payload_size;
+    let mut last_bytes = 0usize;
+    let mut progress_cb = |written: u32, total_chunks: u32| {
+        let bytes = ns35_progress_bytes(written, total_chunks, total);
+        last_bytes = bytes;
+        progress(gulikit_core::update::Progress {
+            submitted: bytes,
+            confirmed: bytes,
+            total,
+        });
+    };
+
+    let flash_result = gulikit_core::ns35::flash_ns35(
+        &mut port,
+        package.payload(),
+        expected_version.as_ref(),
+        &mut progress_cb,
+        cancelled,
+    );
+    drop(port);
+
+    Ok(finalize_ns35_flash(
+        &mut journal,
+        &candidate,
+        &target,
+        package.info(),
+        policy,
+        last_bytes,
+        flash_result,
+        receipt_owner,
+    ))
+}
+
+fn open_ns35_for_update(
+    candidate: &Ns35Candidate,
+    package: &gulikit_core::package::VerifiedPackage,
+) -> Result<(Option<gulikit_core::ns35::Ns35Version>, MacOsNs35Port), String> {
+    let app_slice =
+        gulikit_core::ns35::extract_app_payload(package.payload()).map_err(|e| e.to_string())?;
+    let expected_version = gulikit_core::ns35::extract_release_version(app_slice).ok();
+    let port = MacOsNs35Port::open(candidate)?;
+    Ok((expected_version, port))
+}
+
+fn ns35_uncertain_reply(finalized: &Value, error: &str) -> Value {
+    json!({
+        "event": "attempt_supervision_result",
+        "record_finalized": finalized["record_finalized"],
+        "transfer": {"outcome": "outcome_unknown", "error": error},
+    })
+}
+
+fn classify_ns35_error(candidate: &Ns35Candidate, error: &Ns35Error) -> (Outcome, bool, String) {
+    match error {
+        Ns35Error::Cancelled => (Outcome::CancelledBeforeWrite, false, error.to_string()),
+        Ns35Error::InvalidImageSize { .. }
+        | Ns35Error::InvalidTrailerCrc { .. }
+        | Ns35Error::VersionReadFailed(_)
+        | Ns35Error::ShortVersionResponse { .. }
+        | Ns35Error::InitFailed { .. } => (Outcome::Refused, false, error.to_string()),
+        Ns35Error::VerifyTimeout { .. } if candidate.vendor == NS35_BOOTLOADER_VID_PID.0 => (
+            Outcome::OutcomeUnknown,
+            true,
+            format!(
+                "{error}; bootloader mode (1F29:0000) may not auto-restart — unplug and replug the dock before verifying"
+            ),
+        ),
+        Ns35Error::EraseFailed(_)
+        | Ns35Error::CancelledDuringWrite { .. }
+        | Ns35Error::WriteFailed { .. }
+        | Ns35Error::VerifyMismatch { .. }
+        | Ns35Error::VerifyTimeout { .. } => (Outcome::OutcomeUnknown, true, error.to_string()),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Finalizes the NS35 attempt record from the completed flash result and metadata."
+)]
+fn finalize_ns35_flash(
+    journal: &mut std::fs::File,
+    candidate: &Ns35Candidate,
+    target: &gulikit_platform::discovery::NativeCandidate,
+    package: &gulikit_core::package::PackageInfo,
+    policy: gulikit_core::version::VersionPolicy,
+    last_bytes: usize,
+    flash_result: Result<gulikit_core::ns35::Ns35FlashReport, Ns35Error>,
+    receipt_owner: Option<ReceiptOwner>,
+) -> Value {
+    let total = package.payload_size;
+    match flash_result {
+        Ok(report) => {
+            if let Err(error) = write_event(
+                journal,
+                &json!({"event": "ns35_flash_report", "schema_version": 1, "report": report}),
+            ) {
+                let result = TransferRecord {
+                    outcome: Outcome::OutcomeUnknown,
+                    version_policy: policy,
+                    prewrite_version: Some(report.initial_version.to_string()),
+                    bytes_submitted: total,
+                    bytes_confirmed: total,
+                    error: Some(error.clone()),
+                    ..TransferRecord::default()
+                };
+                let finalized =
+                    finish_ns35_attempt(journal, target, package, &result, receipt_owner);
+                return ns35_uncertain_reply(&finalized, &error);
+            }
+            let result = TransferRecord {
+                outcome: Outcome::TransferCompletedAwaitingVerification,
+                version_policy: policy,
+                prewrite_version: Some(report.initial_version.to_string()),
+                bytes_submitted: total,
+                bytes_confirmed: total,
+                ..TransferRecord::default()
+            };
+            finish_ns35_attempt(journal, target, package, &result, receipt_owner)
+        }
+        Err(error) => {
+            let (outcome, uncertain, message) = classify_ns35_error(candidate, &error);
+            let bytes = if uncertain { last_bytes } else { 0 };
+            let result = TransferRecord {
+                outcome,
+                version_policy: policy,
+                bytes_submitted: bytes,
+                bytes_confirmed: bytes,
+                error: Some(message.clone()),
+                ..TransferRecord::default()
+            };
+            let finalized = finish_ns35_attempt(journal, target, package, &result, receipt_owner);
+            if uncertain {
+                ns35_uncertain_reply(&finalized, &message)
+            } else {
+                finalized
+            }
+        }
+    }
+}
+
+fn finish_ns35_attempt(
+    journal: &mut std::fs::File,
+    target: &gulikit_platform::discovery::NativeCandidate,
+    package: &gulikit_core::package::PackageInfo,
+    result: &TransferRecord,
+    receipt_owner: Option<ReceiptOwner>,
+) -> Value {
+    let action = super::super::operator_action(package.component, result.outcome);
+    let record = json!({
+        "event": "attempt_result",
+        "schema_version": 1,
+        "transport": "vendor_usb_control",
+        "target": target,
+        "package": package,
+        "transfer": result,
+        "operator_action": action,
+    });
+    match receipt_owner {
+        Some(owner) => finalize_record_for_owner(journal, record, owner),
+        None => finalize_record(journal, record),
+    }
+}
+
+fn verify_ns35_attempt(
+    request: VerifyAttempt<'_>,
+    prior: &super::super::PriorAttempt,
+    cancelled: &mut dyn FnMut() -> bool,
+    receipt_owner: Option<ReceiptOwner>,
+) -> Result<Value, AppError> {
+    if cancelled() {
+        return Err("Cancelled before NS35 verification".into());
+    }
+    let _lock = gulikit_platform::lock::ProcessLock::acquire()?;
+    let candidate = select_single_ns35(&discover_ns35()?, None)?;
+    let target = candidate.to_native_candidate();
+    let mut journal = create_host_record(request.record, &[]).map_err(AppError::host_io)?;
+    start_verification(
+        &mut journal,
+        request.attempt,
+        &prior.record,
+        &target,
+        request.confirm_same_controller,
+    )?;
+    let read_result = if cancelled() {
+        Err("Cancelled before NS35 version read".into())
+    } else {
+        MacOsNs35Port::open(&candidate).and_then(|mut port| {
+            let result =
+                gulikit_core::ns35::read_version(&mut port).map_err(|error| error.to_string());
+            drop(port);
+            result
+        })
+    };
+    let (observation, raw_version_bytes, error) = match read_result {
+        Ok(version) => (
+            Some(Verification {
+                component: prior.component,
+                previous_generation: prior.generation,
+                generation: target.generation,
+                same_unit_confirmed: request.confirm_same_controller,
+                model_confirmed: true,
+                version: version.to_string(),
+                expected_version: prior.expected_version.clone(),
+            }),
+            Some(version.bytes.to_vec()),
+            None,
+        ),
+        Err(error) => (None, None, Some(error)),
+    };
+    let outcome = observation.as_ref().map_or(prior.outcome, |observation| {
+        verify_restart(prior.outcome, observation)
+    });
+    let record = json!({
+        "event": "verification_result",
+        "schema_version": 1,
+        "source_attempt": record_path(request.attempt),
+        "verification": observation,
+        "raw_version_bytes": raw_version_bytes,
+        "qualified_bot_lun": Value::Null,
+        "target": target,
+        "same_unit_association": super::super::same_unit_association(request.confirm_same_controller),
+        "transfer": {"outcome": outcome, "error": error, "cleanup_errors": []},
+    });
+    Ok(match receipt_owner {
+        Some(owner) => finalize_record_for_owner(&mut journal, record, owner),
+        None => finalize_record(&mut journal, record),
+    })
 }
 
 fn observed_volume_label(target: &gulikit_platform::discovery::NativeCandidate) -> Option<&str> {
@@ -258,7 +613,7 @@ fn finish_attempt(
 
 pub(in crate::updater) fn execute(
     request: Request,
-    mut main_lease: Option<gulikit_platform::lock::ProcessLock>,
+    main_lease: Option<gulikit_platform::lock::ProcessLock>,
     receipt_owner: Option<ReceiptOwner>,
     cancelled: &mut dyn FnMut() -> bool,
     progress: &mut dyn FnMut(gulikit_core::update::Progress),
@@ -281,68 +636,8 @@ pub(in crate::updater) fn execute(
             product_id.as_deref(),
             cancelled,
         ),
-        Request::Update {
-            package,
-            confirm_ns39,
-            record,
-            expected_attachment,
-            policy,
-            allow_missing_version_file,
-            mass_storage_override,
-            product_id,
-            ..
-        } => {
-            let component = package.info().component;
-            let spec = resolve_component_spec(product_id.as_deref(), component)?;
-            if let Some(spec) = spec {
-                enforce_transport(spec, component, mass_storage_override)?;
-                spec.check_firmware_filename(&package.info().member)?;
-            }
-            let transport_component = if mass_storage_override {
-                Component::Main
-            } else {
-                component
-            };
-            if transport_component == Component::Main && main_lease.is_none() {
-                return Err("Main update requires the supervised filesystem worker".into());
-            }
-            let mut session = if let Some(lease) = main_lease.take() {
-                Session::open_main_worker(confirm_ns39, lease)?
-            } else {
-                Session::open(confirm_ns39, transport_component)?
-            };
-            let target = session.target.clone();
-            check_attachment(expected_attachment, &target)?;
-            if transport_component == Component::Main {
-                enforce_mass_storage_spec(spec, &target)?;
-            }
-            let mut journal = session.create_record(&record).map_err(AppError::host_io)?;
-            start_attempt(
-                &mut journal,
-                &target,
-                package.info(),
-                policy,
-                mass_storage_override,
-            )?;
-            let result = transfer_package(
-                session,
-                &package,
-                policy,
-                allow_missing_version_file,
-                mass_storage_override,
-                spec,
-                &mut journal,
-                cancelled,
-                progress,
-            );
-            Ok(finish_attempt(
-                &mut journal,
-                &target,
-                package.info(),
-                &result,
-                receipt_owner,
-                mass_storage_override,
-            ))
+        update @ Request::Update { .. } => {
+            execute_update(update, main_lease, receipt_owner, cancelled, progress)
         }
         Request::Verify {
             attempt,
@@ -363,6 +658,96 @@ pub(in crate::updater) fn execute(
             receipt_owner,
         ),
     }
+}
+
+fn execute_update(
+    request: Request,
+    mut main_lease: Option<gulikit_platform::lock::ProcessLock>,
+    receipt_owner: Option<ReceiptOwner>,
+    cancelled: &mut dyn FnMut() -> bool,
+    progress: &mut dyn FnMut(gulikit_core::update::Progress),
+) -> Result<Value, AppError> {
+    let Request::Update {
+        package,
+        confirm_ns39,
+        record,
+        expected_attachment,
+        policy,
+        allow_missing_version_file,
+        mass_storage_override,
+        product_id,
+        ..
+    } = request
+    else {
+        return Err("Expected Update request".into());
+    };
+    let component = package.info().component;
+    let spec = resolve_component_spec(product_id.as_deref(), component)?;
+    if let Some(spec) = spec {
+        enforce_transport(spec, component, mass_storage_override)?;
+        spec.check_firmware_filename(&package.info().member)?;
+    }
+    if is_ns35_spec(spec) {
+        if main_lease.is_some() {
+            return Err(
+                "NS35 USB control update must not run under the Main filesystem worker".into(),
+            );
+        }
+        return execute_ns35_update(
+            &package,
+            &record,
+            expected_attachment,
+            policy,
+            receipt_owner,
+            cancelled,
+            progress,
+        );
+    }
+    let transport_component = if mass_storage_override {
+        Component::Main
+    } else {
+        component
+    };
+    if transport_component == Component::Main && main_lease.is_none() {
+        return Err("Main update requires the supervised filesystem worker".into());
+    }
+    let mut session = if let Some(lease) = main_lease.take() {
+        Session::open_main_worker(confirm_ns39, lease)?
+    } else {
+        Session::open(confirm_ns39, transport_component)?
+    };
+    let target = session.target.clone();
+    check_attachment(expected_attachment, &target)?;
+    if transport_component == Component::Main {
+        enforce_mass_storage_spec(spec, &target)?;
+    }
+    let mut journal = session.create_record(&record).map_err(AppError::host_io)?;
+    start_attempt(
+        &mut journal,
+        &target,
+        package.info(),
+        policy,
+        mass_storage_override,
+    )?;
+    let result = transfer_package(
+        session,
+        &package,
+        policy,
+        allow_missing_version_file,
+        mass_storage_override,
+        spec,
+        &mut journal,
+        cancelled,
+        progress,
+    );
+    Ok(finish_attempt(
+        &mut journal,
+        &target,
+        package.info(),
+        &result,
+        receipt_owner,
+        mass_storage_override,
+    ))
 }
 
 #[expect(
@@ -511,6 +896,9 @@ fn probe(
     if let Some(spec) = spec {
         enforce_transport(spec, component, mass_storage_override)?;
     }
+    if is_ns35_spec(spec) {
+        return probe_ns35(component, cancelled);
+    }
     let transport_component = if mass_storage_override {
         Component::Main
     } else {
@@ -624,15 +1012,24 @@ fn verify_attempt(
     retained: &mut Option<gulikit_platform::macos::BluetoothSession>,
     receipt_owner: Option<ReceiptOwner>,
 ) -> Result<Value, AppError> {
-    let prior = read_verification_receipt(request.attempt, request.expected_receipt)?;
+    let prior_attempt = read_verification_receipt(request.attempt, request.expected_receipt)?;
+    let spec = resolve_component_spec(
+        prior_attempt.record["package"]["product_id"].as_str(),
+        prior_attempt.component,
+    )?;
+    if is_ns35_spec(spec) {
+        if let Some(port) = retained.take() {
+            port.surrender();
+        }
+        return verify_ns35_attempt(request, &prior_attempt, cancelled, receipt_owner);
+    }
     let (component, expected_version, previous, generation) = (
-        prior.component,
-        prior.expected_version,
-        prior.outcome,
-        prior.generation,
+        prior_attempt.component,
+        prior_attempt.expected_version,
+        prior_attempt.outcome,
+        prior_attempt.generation,
     );
-    let prior = prior.record;
-    let spec = resolve_component_spec(prior["package"]["product_id"].as_str(), component)?;
+    let prior = prior_attempt.record;
     let allow_missing_version_file = spec.map_or_else(
         || prior["package"]["product_id"].is_string(),
         ComponentSpec::allows_missing_version_file,
@@ -893,7 +1290,11 @@ mod tests {
         let ns35 = resolve_component_spec(Some("ns35"), Component::Main)
             .unwrap()
             .unwrap();
-        let err = enforce_transport(ns35, Component::Main, false).unwrap_err();
+        assert!(enforce_transport(ns35, Component::Main, false).is_ok());
+        assert!(is_ns35_spec(Some(ns35)));
+        let err = enforce_transport(ns35, Component::Main, true).unwrap_err();
+        assert!(err.contains("EP0"), "{err}");
+        let err = enforce_transport(ns35, Component::Bluetooth, false).unwrap_err();
         assert!(err.contains("EP0"), "{err}");
 
         let pc05 = resolve_component_spec(Some("pc05"), Component::Main)
@@ -985,5 +1386,39 @@ mod tests {
         );
         assert_eq!(ver.unwrap(), "4.8");
         assert_eq!(raw, Some(Vec::new()));
+    }
+
+    #[test]
+    fn ns35_candidate_selection_and_progress_scaling_do_not_touch_mass_storage() {
+        let one = Ns35Candidate {
+            entry_id: 77,
+            vendor: 0x343c,
+            product: 0x0000,
+            product_string: Some("USB Type-C Digital AV Adapter".into()),
+        };
+        let selected = select_single_ns35(std::slice::from_ref(&one), None).unwrap();
+        assert_eq!(selected, one);
+        let native = selected.to_native_candidate();
+        assert!(!native.main_volume_candidate);
+        assert!(!native.bluetooth_transport_candidate);
+        assert_eq!(native.disks, [] as [gulikit_platform::macos::Disk; 0]);
+        assert!(native.mount.is_none());
+
+        let err = select_single_ns35(&[], None).unwrap_err();
+        assert!(err.contains("343C:0000"), "{err}");
+        assert!(err.contains("1F29:0000"), "{err}");
+
+        let err = select_single_ns35(&[one.clone(), one.clone()], None).unwrap_err();
+        assert!(err.contains("2 Switch 2 Dock"), "{err}");
+
+        let wrong_attachment = super::super::super::Attachment {
+            ancestor: 99,
+            generation: 99,
+        };
+        assert!(select_single_ns35(&[one], Some(wrong_attachment)).is_err());
+
+        assert_eq!(ns35_progress_bytes(0, 4096, 245_760), 0);
+        assert_eq!(ns35_progress_bytes(2048, 4096, 245_760), 122_880);
+        assert_eq!(ns35_progress_bytes(4096, 4096, 245_760), 245_760);
     }
 }

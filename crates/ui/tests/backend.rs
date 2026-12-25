@@ -160,8 +160,8 @@ fn native_backend_accepts_untested_products_and_local_packages() {
         assert_eq!(info.payload_size, b"untested-firmware-payload".len());
 
         // An uncancelled Update with a missing file must fail with a package error
-        // (or the EP0 transport refusal for Switch 2 Dock ns35), NOT the former
-        // NS39-only product refusal.
+        // (or unavailable on non-macOS hosts for ns35), NOT the former
+        // NS39-only product refusal or mass-storage EP0 refusal.
         let error = NativeDevice::default()
             .run(
                 Work::Update {
@@ -180,9 +180,8 @@ fn native_backend_accepts_untested_products_and_local_packages() {
                 &mut |_| panic!("missing package cannot publish progress"),
             )
             .unwrap_err();
-        if product.id == "ns35" {
-            assert!(error.contains("EP0"), "ns35: {error}");
-            assert!(error.contains("343C:0000"), "ns35: {error}");
+        if product.id == "ns35" && !gulikit_ui::backend::NATIVE_UPDATE_SUPPORTED {
+            assert_eq!(error, gulikit_ui::backend::NATIVE_UPDATE_UNAVAILABLE);
         }
         assert!(
             !error.contains("No file or device was opened."),
@@ -200,8 +199,9 @@ fn native_backend_accepts_untested_products_and_local_packages() {
     assert!(inspect_selected_package_for_product(&exe_path, ns38, Component::Main).is_err());
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
-fn ns35_switch_2_dock_refuses_mass_storage_probe_with_ep0_message() {
+fn ns35_switch_2_dock_is_refused_on_non_macos_hosts() {
     let ns35 = gulikit_core::identity::DeviceCatalog::shared()
         .get("ns35")
         .unwrap();
@@ -213,12 +213,10 @@ fn ns35_switch_2_dock_refuses_mass_storage_probe_with_ep0_message() {
                 confirmed: false,
             },
             &AtomicBool::new(false),
-            &mut |_| panic!("ns35 probe must not emit events"),
+            &mut |_| panic!("ns35 probe must not emit events on non-macOS"),
         )
         .unwrap_err();
-    assert!(probe_err.contains("Switch 2 Dock (NS35)"), "{probe_err}");
-    assert!(probe_err.contains("EP0"), "{probe_err}");
-    assert!(probe_err.contains("1F29:0000"), "{probe_err}");
+    assert_eq!(probe_err, gulikit_ui::backend::NATIVE_UPDATE_UNAVAILABLE);
 }
 
 struct ScriptedDevice(Arc<AtomicUsize>);

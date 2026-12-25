@@ -409,6 +409,10 @@ fn execute_frontend(
     let _ = receipt_owner;
     match request {
         #[cfg(target_os = "macos")]
+        Request::Update { ref product_id, .. } if product_id.as_deref() == Some("ns35") => {
+            native::execute(request, None, receipt_owner, cancelled, progress)
+        }
+        #[cfg(target_os = "macos")]
         Request::Update {
             archive,
             package,
@@ -676,8 +680,11 @@ pub fn execute_main_worker(
         Request::Update {
             package,
             mass_storage_override,
+            product_id,
             ..
-        } if package.info().component == Component::Main || *mass_storage_override => {
+        } if product_id.as_deref() != Some("ns35")
+            && (package.info().component == Component::Main || *mass_storage_override) =>
+        {
             native::execute(request, Some(lease), receipt_owner, cancelled, progress)
         }
         _ => Err("Filesystem supervision is restricted to Main updates; never terminate a Bluetooth capture worker".into()),

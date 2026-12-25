@@ -82,6 +82,24 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     fn gu_usb_description(value: *mut c_void) -> *mut c_char;
+    fn gu_ns35_discover() -> *mut c_char;
+    fn gu_ns35_open(entry_id: u64, error: *mut c_char, capacity: usize) -> *mut c_void;
+    fn gu_ns35_control_transfer(
+        handle: *mut c_void,
+        request_type: u8,
+        request: u8,
+        value: u16,
+        index: u16,
+        bytes: *mut u8,
+        length: u16,
+        timeout_ms: u32,
+        actual: *mut usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn gu_ns35_close(handle: *mut c_void);
+    #[cfg(test)]
+    fn gu_ns35_classify_iokit_error(code: i32) -> i32;
 }
 
 /// Return the code-directory hash of this running macOS executable.
@@ -1204,6 +1222,261 @@ pub fn read_main(confirmed: bool) -> Result<(NativeCandidate, Vec<u8>, MainVersi
     Ok((port.session.target.clone(), raw, version))
 }
 
+/// Read-only discovery record for a connected Switch 2 Dock (`NS35`) matching
+/// `(0x343C, 0x0000)` (normal app) or `(0x1F29, 0x0000)` (bootloader).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Ns35Candidate {
+    pub entry_id: u64,
+    pub vendor: u16,
+    pub product: u16,
+    #[serde(default)]
+    pub product_string: Option<String>,
+}
+
+impl Ns35Candidate {
+    /// Convert this NS35 discovery record into a [`NativeCandidate`] for UI and
+    /// receipt compatibility without marking it as a mass-storage or Bluetooth target.
+    #[must_use]
+    pub fn to_native_candidate(&self) -> NativeCandidate {
+        NativeCandidate {
+            ancestor: self.entry_id,
+            generation: self.entry_id,
+            main_volume_candidate: false,
+            bluetooth_transport_candidate: false,
+            observed_profile: true,
+            conflicting_model: false,
+            usb: Some(crate::discovery::UsbIdentity {
+                vendor: self.vendor,
+                product: self.product,
+            }),
+            storage_identities: Vec::new(),
+            disks: Vec::new(),
+            mount: None,
+        }
+    }
+}
+
+fn parse_ns35_candidates(bytes: &[u8]) -> Result<Vec<Ns35Candidate>, String> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| format!("Invalid native NS35 discovery output: {error}"))
+}
+
+fn map_ns35_io_error_kind(code: i32) -> gulikit_core::ns35::Ns35IoErrorKind {
+    use gulikit_core::ns35::Ns35IoErrorKind;
+    match code {
+        1 => Ns35IoErrorKind::Timeout,
+        2 => Ns35IoErrorKind::Disconnected,
+        3 => Ns35IoErrorKind::Stall,
+        _ => Ns35IoErrorKind::Other,
+    }
+}
+
+fn timeout_to_ms(timeout: Duration) -> u32 {
+    u32::try_from(timeout.as_millis())
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
+/// Enumerate connected USB devices matching NS35 normal (`343C:0000`) or
+/// bootloader (`1F29:0000`) IDs without opening any device.
+///
+/// # Errors
+/// Returns an error if native enumeration allocation or JSON decoding fails.
+pub fn discover_ns35() -> Result<Vec<Ns35Candidate>, String> {
+    // SAFETY: gu_ns35_discover returns a malloc-owned NUL-terminated string or null;
+    // gu_free is its matching deallocator.
+    unsafe {
+        let ptr =
+            NonNull::new(gu_ns35_discover()).ok_or("Native NS35 discovery allocation failed")?;
+        let bytes = CStr::from_ptr(ptr.as_ptr()).to_bytes();
+        let result = parse_ns35_candidates(bytes);
+        gu_free(ptr.as_ptr().cast());
+        result
+    }
+}
+
+/// Live macOS `IOUSBDeviceInterface182` EP0 control-transfer port for NS35.
+pub struct MacOsNs35Port {
+    handle: Option<NonNull<c_void>>,
+    candidate: Ns35Candidate,
+}
+
+impl MacOsNs35Port {
+    /// Open an NS35 USB device handle for EP0 control transfers.
+    ///
+    /// # Errors
+    /// Returns an error if the device disappeared, access was denied, or `IOKit`
+    /// could not open the device interface.
+    pub fn open(candidate: &Ns35Candidate) -> Result<Self, String> {
+        let mut error = [0i8; 1024];
+        // SAFETY: gu_ns35_open writes at most error.len() bytes and returns an owned handle or null.
+        let handle = NonNull::new(unsafe {
+            gu_ns35_open(candidate.entry_id, error.as_mut_ptr(), error.len())
+        })
+        .ok_or_else(|| error_string(&error))?;
+        Ok(Self {
+            handle: Some(handle),
+            candidate: candidate.clone(),
+        })
+    }
+
+    /// Return the discovery candidate currently bound to this handle.
+    #[must_use]
+    pub fn candidate(&self) -> &Ns35Candidate {
+        &self.candidate
+    }
+
+    /// Close and release the underlying `IOUSBDeviceInterface` handle.
+    pub fn close(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: unique ownership; gu_ns35_close closes and releases the handle once.
+            unsafe {
+                gu_ns35_close(handle.as_ptr());
+            }
+        }
+    }
+
+    fn execute_control(
+        &self,
+        request_type: u8,
+        request: u8,
+        value: u16,
+        index: u16,
+        bytes: &mut [u8],
+        timeout: Duration,
+    ) -> Result<usize, gulikit_core::ns35::Ns35IoError> {
+        use gulikit_core::ns35::{Ns35IoError, Ns35IoErrorKind};
+        let handle = self.handle.ok_or_else(|| {
+            Ns35IoError::new(
+                Ns35IoErrorKind::Disconnected,
+                0,
+                "NS35 USB handle is closed",
+            )
+        })?;
+        let length = u16::try_from(bytes.len()).map_err(|_| {
+            Ns35IoError::new(
+                Ns35IoErrorKind::Other,
+                0,
+                format!(
+                    "EP0 control transfer length {} exceeds u16::MAX",
+                    bytes.len()
+                ),
+            )
+        })?;
+        let timeout_ms = timeout_to_ms(timeout);
+        let mut actual = 0usize;
+        let mut error = [0i8; 1024];
+        // SAFETY: handle is live and owned, bytes/actual/error stay valid for the synchronous call.
+        let code = unsafe {
+            gu_ns35_control_transfer(
+                handle.as_ptr(),
+                request_type,
+                request,
+                value,
+                index,
+                bytes.as_mut_ptr(),
+                length,
+                timeout_ms,
+                &raw mut actual,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if code == 0 {
+            Ok(actual)
+        } else {
+            Err(Ns35IoError::new(
+                map_ns35_io_error_kind(code),
+                actual,
+                error_string(&error),
+            ))
+        }
+    }
+}
+
+impl Drop for MacOsNs35Port {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl gulikit_core::ns35::Ns35Port for MacOsNs35Port {
+    fn control_in(
+        &mut self,
+        request_type: u8,
+        request: u8,
+        value: u16,
+        index: u16,
+        buf: &mut [u8],
+        timeout: Duration,
+    ) -> Result<usize, gulikit_core::ns35::Ns35IoError> {
+        self.execute_control(request_type, request, value, index, buf, timeout)
+    }
+
+    fn control_out(
+        &mut self,
+        request_type: u8,
+        request: u8,
+        value: u16,
+        index: u16,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<usize, gulikit_core::ns35::Ns35IoError> {
+        let mut buf = data.to_vec();
+        self.execute_control(request_type, request, value, index, &mut buf, timeout)
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+
+    fn reopen_after_restart(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), gulikit_core::ns35::Ns35IoError> {
+        use gulikit_core::ns35::{Ns35IoError, Ns35IoErrorKind};
+        self.close();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let last_error = match discover_ns35() {
+                Ok(candidates) => match candidates.as_slice() {
+                    [candidate] => match Self::open(candidate) {
+                        Ok(port) => {
+                            *self = port;
+                            return Ok(());
+                        }
+                        Err(error) => Some(error),
+                    },
+                    [] => None,
+                    many => {
+                        return Err(Ns35IoError::new(
+                            Ns35IoErrorKind::Other,
+                            0,
+                            format!(
+                                "Found {} NS35 USB candidates after restart; keep only one Switch 2 Dock connected",
+                                many.len()
+                            ),
+                        ));
+                    }
+                },
+                Err(error) => Some(error),
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Ns35IoError::new(
+                    Ns35IoErrorKind::Disconnected,
+                    0,
+                    last_error.unwrap_or_else(|| {
+                        "No NS35 device (343C:0000 or 1F29:0000) reappeared after restart"
+                            .to_owned()
+                    }),
+                ));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1532,5 +1805,83 @@ mod tests {
     fn read_only_usb_observations_decode_cleanly() {
         let observations = super::discover_usb_observations().unwrap();
         let _report = crate::discovery::identify_gulikit_devices(&observations);
+    }
+
+    #[test]
+    fn ns35_candidate_json_and_native_conversion_preserve_identity() {
+        let json = br#"[
+            {"entry_id":42,"vendor":13372,"product":0,"product_string":"USB Type-C Digital AV Adapter"},
+            {"entry_id":99,"vendor":7977,"product":0,"product_string":null}
+        ]"#;
+        let candidates = super::parse_ns35_candidates(json).unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].vendor, 0x343c);
+        assert_eq!(candidates[0].product, 0x0000);
+        assert_eq!(
+            candidates[0].product_string.as_deref(),
+            Some("USB Type-C Digital AV Adapter")
+        );
+        assert_eq!(candidates[1].vendor, 0x1f29);
+        assert_eq!(candidates[1].product_string, None);
+
+        let native = candidates[0].to_native_candidate();
+        assert_eq!(native.ancestor, 42);
+        assert_eq!(native.generation, 42);
+        assert!(!native.main_volume_candidate);
+        assert!(!native.bluetooth_transport_candidate);
+        assert_eq!(
+            native.usb,
+            Some(crate::discovery::UsbIdentity {
+                vendor: 0x343c,
+                product: 0x0000
+            })
+        );
+        assert_eq!(native.disks, [] as [crate::discovery::Disk; 0]);
+        assert!(native.mount.is_none());
+        assert!(super::parse_ns35_candidates(br#"{"not":"an array"}"#).is_err());
+    }
+
+    #[test]
+    fn ns35_iokit_error_classification_maps_timeout_disconnect_stall_and_other() {
+        use gulikit_core::ns35::Ns35IoErrorKind;
+        let from_u32 = |v: u32| i32::from_ne_bytes(v.to_ne_bytes());
+        // SAFETY: pure C classifier taking an integer value and doing no I/O.
+        unsafe {
+            assert_eq!(super::gu_ns35_classify_iokit_error(0), 0);
+            for timeout in [0xe000_02d6_u32, 0xe000_02ed_u32, 0xe000_4051_u32] {
+                let code = super::gu_ns35_classify_iokit_error(from_u32(timeout));
+                assert_eq!(code, 1, "expected timeout for 0x{timeout:08x}");
+                assert_eq!(
+                    super::map_ns35_io_error_kind(code),
+                    Ns35IoErrorKind::Timeout
+                );
+            }
+            for disconnected in [
+                0xe000_02c0_u32,
+                0xe000_02eb_u32,
+                0xe000_02d9_u32,
+                0xe000_02d7_u32,
+            ] {
+                let code = super::gu_ns35_classify_iokit_error(from_u32(disconnected));
+                assert_eq!(code, 2, "expected disconnected for 0x{disconnected:08x}");
+                assert_eq!(
+                    super::map_ns35_io_error_kind(code),
+                    Ns35IoErrorKind::Disconnected
+                );
+            }
+            for stall in [0xe000_404f_u32, 0xe000_5000_u32] {
+                let code = super::gu_ns35_classify_iokit_error(from_u32(stall));
+                assert_eq!(code, 3, "expected stall for 0x{stall:08x}");
+                assert_eq!(super::map_ns35_io_error_kind(code), Ns35IoErrorKind::Stall);
+            }
+            let other = super::gu_ns35_classify_iokit_error(from_u32(0xe000_02bc_u32));
+            assert_eq!(other, 4);
+            assert_eq!(super::map_ns35_io_error_kind(other), Ns35IoErrorKind::Other);
+        }
+        assert_eq!(super::timeout_to_ms(std::time::Duration::from_millis(0)), 1);
+        assert_eq!(
+            super::timeout_to_ms(std::time::Duration::from_secs(5)),
+            5000
+        );
     }
 }

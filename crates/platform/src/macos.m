@@ -2,7 +2,9 @@
 // policy are Rust-owned.
 #import <DiskArbitration/DiskArbitration.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOCFPlugIn.h>
 #import <IOKit/IOKitLib.h>
+#import <IOKit/usb/IOUSBLib.h>
 #import <IOKit/usb/USB.h>
 #import <IOUSBHost/IOUSBHost.h>
 #import <Security/Security.h>
@@ -999,4 +1001,205 @@ char *gu_usb_description(void *context) {
                 transport.outputAddress, total, raw]
             .UTF8String);
   }
+}
+
+// --- NS35 Switch 2 Dock USB EP0 control-transfer bridge ---
+
+typedef struct {
+  IOUSBDeviceInterface182 **dev;
+  BOOL opened;
+} GuNs35Handle;
+
+int gu_ns35_classify_iokit_error(int32_t code) {
+  if (code == (int32_t)kIOReturnSuccess)
+    return 0;
+  if (code == (int32_t)kIOReturnTimeout ||
+      code == (int32_t)kIOReturnNotResponding ||
+      code == (int32_t)kIOUSBTransactionTimeout)
+    return 1;
+  if (code == (int32_t)kIOReturnNoDevice || code == (int32_t)kIOReturnAborted ||
+      code == (int32_t)kIOReturnNotAttached ||
+      code == (int32_t)kIOReturnOffline)
+    return 2;
+  if (code == (int32_t)kIOUSBPipeStalled || code == (int32_t)0xe0005000U)
+    return 3;
+  return 4;
+}
+
+// Read-only IORegistry scan for NS35 USB devices matching (0x343c, 0x0000) or
+// (0x1f29, 0x0000). Never opens or captures any device.
+char *gu_ns35_discover(void) {
+  @autoreleasepool {
+    NSMutableArray *results = [NSMutableArray new];
+    io_iterator_t iterator = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault,
+                                     IOServiceMatching("IOUSBHostDevice"),
+                                     &iterator) == KERN_SUCCESS &&
+        iterator) {
+      io_service_t service;
+      while ((service = IOIteratorNext(iterator))) {
+        uint64_t dev_id = entry_id(service);
+        NSDictionary *p = properties(service);
+        NSNumber *vid = [p[@"idVendor"] isKindOfClass:NSNumber.class]
+                            ? p[@"idVendor"]
+                            : nil;
+        NSNumber *pid = [p[@"idProduct"] isKindOfClass:NSNumber.class]
+                            ? p[@"idProduct"]
+                            : nil;
+        if (dev_id && vid && pid) {
+          uint16_t vendor = vid.unsignedShortValue;
+          uint16_t product = pid.unsignedShortValue;
+          if ((vendor == 0x343c && product == 0x0000) ||
+              (vendor == 0x1f29 && product == 0x0000)) {
+            NSString *productString = nonempty_string(p[@"USB Product Name"]);
+            [results addObject:@{
+              @"entry_id" : @(dev_id),
+              @"vendor" : @(vendor),
+              @"product" : @(product),
+              @"product_string" : productString ?: NSNull.null
+            }];
+          }
+        }
+        IOObjectRelease(service);
+      }
+      IOObjectRelease(iterator);
+    }
+    NSError *error = nil;
+    NSData *json =
+        [NSJSONSerialization dataWithJSONObject:results
+                                        options:NSJSONWritingSortedKeys
+                                          error:&error];
+    return json ? strndup(json.bytes, json.length) : strdup("[]");
+  }
+}
+
+void *gu_ns35_open(uint64_t id, char *message, size_t capacity) {
+  @autoreleasepool {
+    io_service_t service = IOServiceGetMatchingService(
+        kIOMainPortDefault, IORegistryEntryIDMatching(id));
+    if (!service) {
+      error_text(message, capacity, @"Selected NS35 USB device disappeared");
+      return NULL;
+    }
+
+    IOCFPlugInInterface **plugIn = NULL;
+    SInt32 score = 0;
+    kern_return_t kr = IOCreatePlugInInterfaceForService(
+        service, kIOUSBDeviceUserClientTypeID, kIOCFPlugInInterfaceID, &plugIn,
+        &score);
+    IOObjectRelease(service);
+    if (kr != kIOReturnSuccess || !plugIn) {
+      error_text(
+          message, capacity,
+          [NSString
+              stringWithFormat:@"Failed to create IOKit USB plugin interface "
+                               @"for NS35: 0x%08x",
+                               (unsigned)kr]);
+      return NULL;
+    }
+
+    IOUSBDeviceInterface182 **dev = NULL;
+    HRESULT hr = (*plugIn)->QueryInterface(
+        plugIn, CFUUIDGetUUIDBytes(kIOUSBDeviceInterfaceID182), (LPVOID *)&dev);
+    (*plugIn)->Release(plugIn);
+    if (hr != S_OK || !dev) {
+      error_text(
+          message, capacity,
+          [NSString
+              stringWithFormat:@"Failed to query IOUSBDeviceInterface182 for "
+                               @"NS35: 0x%08x",
+                               (unsigned)hr]);
+      return NULL;
+    }
+
+    IOReturn openKr = (*dev)->USBDeviceOpen(dev);
+    if (openKr == kIOReturnExclusiveAccess) {
+      openKr = (*dev)->USBDeviceOpenSeize(dev);
+    }
+    if (openKr != kIOReturnSuccess) {
+      (*dev)->Release(dev);
+      if (openKr == kIOReturnNotPrivileged) {
+        error_text(message, capacity,
+                   @"NS35 USB open denied (kIOReturnNotPrivileged). Relaunch "
+                    "the desktop updater and approve the administrator prompt, "
+                    "or run the CLI with administrator privileges.");
+      } else {
+        error_text(
+            message, capacity,
+            [NSString stringWithFormat:@"Failed to open NS35 USB device: "
+                                       @"0x%08x",
+                                       (unsigned)openKr]);
+      }
+      return NULL;
+    }
+
+    GuNs35Handle *handle = calloc(1, sizeof(*handle));
+    if (!handle) {
+      (*dev)->USBDeviceClose(dev);
+      (*dev)->Release(dev);
+      error_text(message, capacity, @"Out of memory allocating NS35 handle");
+      return NULL;
+    }
+    handle->dev = dev;
+    handle->opened = YES;
+    return handle;
+  }
+}
+
+int gu_ns35_control_transfer(void *context, uint8_t request_type,
+                             uint8_t request, uint16_t value, uint16_t index,
+                             uint8_t *bytes, uint16_t length,
+                             uint32_t timeout_ms, size_t *actual, char *message,
+                             size_t capacity) {
+  @autoreleasepool {
+    if (!context) {
+      if (actual)
+        *actual = 0;
+      error_text(message, capacity, @"NS35 USB handle is closed");
+      return 4;
+    }
+    GuNs35Handle *handle = context;
+    IOUSBDevRequestTO req;
+    memset(&req, 0, sizeof(req));
+    req.bmRequestType = request_type;
+    req.bRequest = request;
+    req.wValue = value;
+    req.wIndex = index;
+    req.wLength = length;
+    req.pData = bytes;
+    req.wLenDone = 0;
+    req.noDataTimeout = timeout_ms;
+    req.completionTimeout = timeout_ms;
+
+    IOReturn kr = (*handle->dev)->DeviceRequestTO(handle->dev, &req);
+    if (actual)
+      *actual = (size_t)req.wLenDone;
+    int kind = gu_ns35_classify_iokit_error((int32_t)kr);
+    if (kind != 0) {
+      error_text(
+          message, capacity,
+          [NSString
+              stringWithFormat:@"NS35 EP0 control transfer failed "
+                               @"(bmRequestType=0x%02x bRequest=0x%02x "
+                               @"wValue=0x%04x wIndex=0x%04x len=%u): 0x%08x",
+                               request_type, request, value, index, length,
+                               (unsigned)kr]);
+    }
+    return kind;
+  }
+}
+
+void gu_ns35_close(void *context) {
+  if (!context)
+    return;
+  GuNs35Handle *handle = context;
+  if (handle->dev) {
+    if (handle->opened) {
+      (*handle->dev)->USBDeviceClose(handle->dev);
+      handle->opened = NO;
+    }
+    (*handle->dev)->Release(handle->dev);
+    handle->dev = NULL;
+  }
+  free(handle);
 }

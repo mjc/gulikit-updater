@@ -245,13 +245,6 @@ fn auto_record_path(initial_directory: Option<&Path>, kind: &str) -> Result<Path
     Err("Could not allocate a unique host operation record path.".into())
 }
 
-fn vendor_usb_control_error(product: Product) -> String {
-    format!(
-        "{} uses USB EP0 control transfers (343C:0000 / 1F29:0000), not a mass-storage drive or Bluetooth SCSI updater. Mass-storage probing and flashing are refused so a connected GuliKit controller drive is never touched. Use the vendor dock updater instead.",
-        product.display_name
-    )
-}
-
 fn resolve_transport(
     product: Product,
     component: Component,
@@ -264,7 +257,10 @@ fn resolve_transport(
     })?;
     match spec.transport {
         gulikit_core::identity::UpdateTransport::VendorUsbControl => {
-            Err(vendor_usb_control_error(product))
+            if !NATIVE_UPDATE_SUPPORTED {
+                return Err(NATIVE_UPDATE_UNAVAILABLE.into());
+            }
+            Ok((spec, false, false))
         }
         gulikit_core::identity::UpdateTransport::MassStorageVolume => Ok((
             spec,
@@ -723,26 +719,8 @@ mod tests {
     }
 
     #[test]
-    fn run_native_derives_transport_flags_from_component_spec_and_refuses_ns35() {
+    fn run_native_derives_transport_flags_from_component_spec_including_ns35() {
         let catalog = gulikit_core::identity::DeviceCatalog::shared();
-        let ns35 = catalog.get("ns35").unwrap();
-        let err = run_native(
-            Work::Inspect {
-                product: ns35,
-                component: Component::Main,
-                confirmed: false,
-            },
-            &AtomicBool::new(false),
-            &mut |_| {},
-            None,
-            &mut |_, _, _| panic!("ns35 must never dispatch mass-storage probe"),
-        )
-        .unwrap_err();
-        assert!(err.contains("Switch 2 Dock (NS35)"), "{err}");
-        assert!(err.contains("EP0"), "{err}");
-        assert!(err.contains("343C:0000"), "{err}");
-        assert!(err.contains("1F29:0000"), "{err}");
-
         let target = gulikit_platform::discovery::NativeCandidate {
             ancestor: 1,
             generation: 1,
@@ -755,13 +733,32 @@ mod tests {
             disks: vec![],
             mount: None,
         };
+        if !NATIVE_UPDATE_SUPPORTED {
+            let ns35 = catalog.get("ns35").unwrap();
+            let err = run_native(
+                Work::Inspect {
+                    product: ns35,
+                    component: Component::Main,
+                    confirmed: false,
+                },
+                &AtomicBool::new(false),
+                &mut |_| {},
+                None,
+                &mut |_, _, _| panic!("ns35 must be refused on non-macOS hosts"),
+            )
+            .unwrap_err();
+            assert_eq!(err, NATIVE_UPDATE_UNAVAILABLE);
+        }
         for (id, component, exp_confirm, exp_allow_missing, exp_msc_override) in [
             ("ns39", Component::Main, false, false, false),
             ("ns39", Component::Bluetooth, false, false, false),
             ("ns68", Component::Bluetooth, true, true, true),
             ("ns38", Component::Bluetooth, true, false, false),
             ("es", Component::Main, true, true, false),
-        ] {
+        ]
+        .into_iter()
+        .chain(NATIVE_UPDATE_SUPPORTED.then_some(("ns35", Component::Main, true, false, false)))
+        {
             let product = catalog.get(id).unwrap();
             let event = run_native(
                 Work::Inspect {
