@@ -815,7 +815,7 @@ mod tests {
         assert!(err.contains("es pro"), "{err}");
 
         let ok_path = dir.path().join("ES_V4.6.bin");
-        std::fs::write(&ok_path, b"payload").unwrap();
+        std::fs::write(&ok_path, vec![0x5a_u8; 16_384]).unwrap();
         let Event::Package { info, .. } =
             inspect_selected_package_for_product(&ok_path, es, Component::Main).unwrap()
         else {

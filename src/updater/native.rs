@@ -540,6 +540,7 @@ mod tests {
             payload_sha256: "c".repeat(64),
             source_url: "https://www.gulikit.com/newsinfo/887152.html".into(),
             parser: ArchiveParserKind::MainBinV1,
+            bt_signature: None,
         })
         .unwrap();
         let data = selection.data();

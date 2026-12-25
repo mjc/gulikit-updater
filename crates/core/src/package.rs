@@ -35,6 +35,8 @@ pub enum ArchiveParserKind {
     BluetoothPeV1,
     /// A bounded raw firmware BIN for any catalog product; the selected member is the payload.
     RawBinV1,
+    /// A Bluetooth PE32 updater whose member SHA-256 is pinned while the embedded `FOT\0` payload length is read from the PE header.
+    BluetoothPeAutoV1,
 }
 
 /// Descriptive snapshot supplied by the pinned archive-record loader.
@@ -61,6 +63,8 @@ pub struct ArchiveSelectionData {
     pub payload_sha256: String,
     pub source_url: String,
     pub parser: ArchiveParserKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bt_signature: Option<[u8; 16]>,
 }
 
 /// Structurally validated snapshot of one selected archive record.
@@ -211,12 +215,20 @@ impl PackageInfo {
     #[must_use]
     pub fn matches_archive_selection(&self, selection: &ArchiveSelection) -> bool {
         let data = selection.data();
+        let payload_matches = if data.parser == ArchiveParserKind::BluetoothPeAutoV1 {
+            self.payload_size > 0
+                && self.payload_size <= MAX_BLUETOOTH_PAYLOAD_SIZE
+                && self.payload_size.is_multiple_of(512)
+                && valid_sha256(&self.payload_sha256)
+        } else {
+            self.payload_size == usize::try_from(data.payload_size).unwrap_or(usize::MAX)
+                && self.payload_sha256 == data.payload_sha256
+        };
         self.model == Model::Kk3Max
             && self.product_id == data.product_id
             && self.component == data.component
             && self.version == data.version
-            && self.payload_size == usize::try_from(data.payload_size).unwrap_or(usize::MAX)
-            && self.payload_sha256 == data.payload_sha256
+            && payload_matches
             && self.archive_sha256 == data.archive_sha256
             && self.source_url == data.source_url
             && self.member == data.firmware_member
@@ -229,6 +241,7 @@ pub struct VerifiedPackage {
     info: PackageInfo,
     payload: Vec<u8>,
     bluetooth_version: Option<u16>,
+    bt_signature: Option<[u8; 16]>,
 }
 
 impl VerifiedPackage {
@@ -273,10 +286,12 @@ impl VerifiedPackage {
             },
             payload,
             bluetooth_version: release.bluetooth_version,
+            bt_signature: (component == Component::Bluetooth)
+                .then_some(crate::version::BT_SIGNATURE),
         })
     }
 
-    /// Inspect an archive using a structurally validated KK3 format selection.
+    /// Inspect an archive using a structurally validated format selection.
     ///
     /// The caller must obtain the selection from the exact archive record resolved
     /// at its immutable revision. This verifies the selected archive/member/payload
@@ -284,7 +299,7 @@ impl VerifiedPackage {
     ///
     /// # Errors
     /// Rejects mismatched archive/member/payload size or digest, unsupported PE
-    /// metadata, and malformed selected package contents.
+    /// metadata, structurally invalid firmware images, and malformed selected package contents.
     pub fn inspect_selected(
         bytes: &[u8],
         selection: &ArchiveSelection,
@@ -297,28 +312,50 @@ impl VerifiedPackage {
             .map_err(|_| PackageError::InvalidArchiveSelection("member_size"))?;
         let member = read_member(bytes, &data.firmware_member, member_size)?;
         verify_bytes(&member, member_size, &data.member_sha256, "member")?;
-        let (payload, bluetooth_version) = match data.parser {
-            ArchiveParserKind::MainBinV1 | ArchiveParserKind::RawBinV1 => (member, None),
+        let (payload, bluetooth_version, bt_signature) = match data.parser {
+            ArchiveParserKind::MainBinV1 => (member, None, None),
+            ArchiveParserKind::RawBinV1 => {
+                if let Some(product_id) = data.product_id.as_deref() {
+                    validate_binary_structure(product_id, data.component, &member)?;
+                }
+                (member, None, None)
+            }
             ArchiveParserKind::BluetoothPeV1 => {
                 let expected_payload_size = usize::try_from(data.payload_size)
                     .map_err(|_| PackageError::InvalidArchiveSelection("payload_size"))?;
                 let version = parse_bluetooth_version(&data.version)?;
+                let sig = data.bt_signature.unwrap_or(crate::version::BT_SIGNATURE);
                 let payload =
-                    extract_bluetooth_payload_for(&member, version, expected_payload_size)?;
-                (payload, Some(version))
+                    extract_bluetooth_payload_for(&member, version, expected_payload_size, &sig)?;
+                (payload, Some(version), Some(sig))
+            }
+            ArchiveParserKind::BluetoothPeAutoV1 => {
+                let expected_version = parse_bluetooth_version(&data.version)?;
+                let sig = data
+                    .bt_signature
+                    .ok_or(PackageError::InvalidArchiveSelection("bt_signature"))?;
+                let (payload, version) =
+                    extract_bluetooth_payload_auto(&member, Some(expected_version), &sig, true)?;
+                (payload, Some(version), Some(sig))
             }
         };
-        let payload_size = usize::try_from(data.payload_size)
-            .map_err(|_| PackageError::InvalidArchiveSelection("payload_size"))?;
-        verify_bytes(&payload, payload_size, &data.payload_sha256, "payload")?;
+        let (payload_size, payload_sha256) = if data.parser == ArchiveParserKind::BluetoothPeAutoV1
+        {
+            (payload.len(), hex::encode(Sha256::digest(&payload)))
+        } else {
+            let expected_size = usize::try_from(data.payload_size)
+                .map_err(|_| PackageError::InvalidArchiveSelection("payload_size"))?;
+            verify_bytes(&payload, expected_size, &data.payload_sha256, "payload")?;
+            (payload.len(), data.payload_sha256.clone())
+        };
         Ok(Self {
             info: PackageInfo {
                 model: Model::Kk3Max,
                 product_id: data.product_id.clone(),
                 component: data.component,
                 version: data.version.clone(),
-                payload_size: payload.len(),
-                payload_sha256: data.payload_sha256.clone(),
+                payload_size,
+                payload_sha256,
                 archive_sha256: data.archive_sha256.clone(),
                 source_url: data.source_url.clone(),
                 member: data.firmware_member.clone(),
@@ -326,6 +363,7 @@ impl VerifiedPackage {
             },
             payload,
             bluetooth_version,
+            bt_signature,
         })
     }
 
@@ -359,6 +397,38 @@ impl VerifiedPackage {
             return Self::inspect_untested_local_bin(bytes, base_filename, product_id, component);
         }
         if has_extension(base_filename, "exe") {
+            let spec = catalog_component_spec(product_id, component);
+            if component == Component::Bluetooth
+                && let Some(sig) = spec.and_then(|s| s.bt_signature)
+                && bytes.len() <= MAX_ARCHIVE_MEMBER_SIZE
+            {
+                if let Some(spec) = spec {
+                    spec.check_firmware_filename(base_filename)
+                        .map_err(PackageError::LocalPackage)?;
+                }
+                if let Ok((payload, bt_ver)) =
+                    extract_bluetooth_payload_auto(bytes, None, &sig, false)
+                {
+                    let version = format!("{}.{:02}", bt_ver / 100, bt_ver % 100);
+                    return Ok(Self {
+                        info: PackageInfo {
+                            model: Model::Kk3Max,
+                            product_id: Some(product_id.to_owned()),
+                            component,
+                            version,
+                            payload_size: payload.len(),
+                            payload_sha256: hex::encode(Sha256::digest(&payload)),
+                            archive_sha256: hex::encode(Sha256::digest(bytes)),
+                            source_url: LOCAL_SOURCE_URL.into(),
+                            member: base_filename.to_owned(),
+                            archive_selection: None,
+                        },
+                        payload,
+                        bluetooth_version: Some(bt_ver),
+                        bt_signature: Some(sig),
+                    });
+                }
+            }
             return Err(PackageError::LocalPackage(
                 "opaque Windows .exe updater cannot be extracted automatically; please supply a .bin or .zip firmware package".into(),
             ));
@@ -388,6 +458,7 @@ impl VerifiedPackage {
             spec.check_firmware_filename(base_filename)
                 .map_err(PackageError::LocalPackage)?;
         }
+        validate_binary_structure(product_id, component, bytes)?;
         let digest = hex::encode(Sha256::digest(bytes));
         let version = parse_version_from_filename(base_filename).unwrap_or_else(|| "local".into());
         Ok(Self {
@@ -405,6 +476,7 @@ impl VerifiedPackage {
             },
             payload: bytes.to_vec(),
             bluetooth_version: None,
+            bt_signature: None,
         })
     }
 
@@ -437,31 +509,35 @@ impl VerifiedPackage {
 
         if bin_entries.is_empty() {
             if !exe_entries.is_empty() {
-                if component == Component::Bluetooth
-                    && exe_entries.len() == 1
-                    && let Some((payload, bt_ver, version)) =
-                        try_extract_local_bt_pe(&mut archive, exe_entries[0].0)?
-                {
-                    if let Some(spec) = spec {
-                        spec.check_firmware_filename(&exe_entries[0].1)
-                            .map_err(PackageError::LocalPackage)?;
+                if component == Component::Bluetooth && exe_entries.len() == 1 {
+                    let expected_sig = spec
+                        .and_then(|s| s.bt_signature)
+                        .unwrap_or(crate::version::BT_SIGNATURE);
+                    if let Some((payload, bt_ver, version)) =
+                        try_extract_local_bt_pe(&mut archive, exe_entries[0].0, &expected_sig)?
+                    {
+                        if let Some(spec) = spec {
+                            spec.check_firmware_filename(&exe_entries[0].1)
+                                .map_err(PackageError::LocalPackage)?;
+                        }
+                        return Ok(Self {
+                            info: PackageInfo {
+                                model: Model::Kk3Max,
+                                product_id: Some(product_id.to_owned()),
+                                component,
+                                version,
+                                payload_size: payload.len(),
+                                payload_sha256: hex::encode(Sha256::digest(&payload)),
+                                archive_sha256: hex::encode(Sha256::digest(bytes)),
+                                source_url: LOCAL_SOURCE_URL.into(),
+                                member: exe_entries[0].1.clone(),
+                                archive_selection: None,
+                            },
+                            payload,
+                            bluetooth_version: Some(bt_ver),
+                            bt_signature: Some(expected_sig),
+                        });
                     }
-                    return Ok(Self {
-                        info: PackageInfo {
-                            model: Model::Kk3Max,
-                            product_id: Some(product_id.to_owned()),
-                            component,
-                            version,
-                            payload_size: payload.len(),
-                            payload_sha256: hex::encode(Sha256::digest(&payload)),
-                            archive_sha256: hex::encode(Sha256::digest(bytes)),
-                            source_url: LOCAL_SOURCE_URL.into(),
-                            member: exe_entries[0].1.clone(),
-                            archive_selection: None,
-                        },
-                        payload,
-                        bluetooth_version: Some(bt_ver),
-                    });
                 }
                 let names = format_member_names(&exe_entries);
                 return Err(PackageError::LocalPackage(format!(
@@ -476,6 +552,7 @@ impl VerifiedPackage {
         let (selected_index, selected_name) =
             select_bin_member(&bin_entries, product_id, model_code, spec)?;
         let payload = read_bounded_zip_entry(&mut archive, selected_index)?;
+        validate_binary_structure(product_id, component, &payload)?;
         let version = parse_version_from_filename(&selected_name)
             .or_else(|| parse_version_from_filename(base_filename))
             .unwrap_or_else(|| "local".into());
@@ -494,6 +571,7 @@ impl VerifiedPackage {
             },
             payload,
             bluetooth_version: None,
+            bt_signature: None,
         })
     }
 
@@ -505,6 +583,13 @@ impl VerifiedPackage {
     pub(crate) fn bluetooth_version(&self) -> Option<u16> {
         self.bluetooth_version
     }
+
+    /// Expected 16-byte Bluetooth `F1` hardware identity signature for this package, if any.
+    #[must_use]
+    pub const fn bluetooth_signature(&self) -> Option<[u8; 16]> {
+        self.bt_signature
+    }
+
     #[must_use]
     pub fn payload(&self) -> &[u8] {
         &self.payload
@@ -692,11 +777,8 @@ fn validate_archive_selection(data: &ArchiveSelectionData) -> Result<(), Package
         || data.archive_size > MAX_ARCHIVE_SIZE as u64
         || data.member_size == 0
         || data.member_size > MAX_ARCHIVE_MEMBER_SIZE as u64
-        || data.payload_size == 0
-        || data.payload_size > MAX_ARCHIVE_MEMBER_SIZE as u64
         || !valid_sha256(&data.archive_sha256)
         || !valid_sha256(&data.member_sha256)
-        || !valid_sha256(&data.payload_sha256)
         || data.source_url.len() > 2048
         || !data.source_url.starts_with("https://")
         || data.source_url.bytes().any(|byte| byte.is_ascii_control())
@@ -704,56 +786,122 @@ fn validate_archive_selection(data: &ArchiveSelectionData) -> Result<(), Package
         return Err(invalid("record fields"));
     }
     match data.parser {
-        ArchiveParserKind::RawBinV1 => {
-            let product = data
-                .product_id
-                .as_deref()
-                .filter(|slug| valid_product_slug(slug))
-                .ok_or_else(|| invalid("product_id"))?;
-            if !valid_raw_version(&data.version) {
-                return Err(invalid("version"));
-            }
-            let expected_path = format!(
-                "/{product}/{component_path}/v{}/{}",
-                data.version, data.archive
-            );
-            if !valid_raw_archive_filename(&data.archive)
-                || !valid_raw_bin_member(&data.firmware_member)
-                || data.path != expected_path
-            {
-                return Err(invalid("record fields"));
-            }
-            if data.member_size != data.payload_size || data.member_sha256 != data.payload_sha256 {
-                return Err(invalid("component/parser or payload bounds"));
-            }
-        }
+        ArchiveParserKind::BluetoothPeAutoV1 => validate_bt_auto_selection(data),
+        ArchiveParserKind::RawBinV1 => validate_raw_bin_selection(data, component_path),
         ArchiveParserKind::MainBinV1 | ArchiveParserKind::BluetoothPeV1 => {
-            if data.product_id.as_deref().is_some_and(|id| id != "kk3-max") {
-                return Err(invalid("product_id"));
-            }
-            parse_canonical_version(data.component, &data.version)?;
-            let expected_path = format!(
-                "/kk3-max/{component_path}/v{}/{}",
-                data.version, data.archive
-            );
-            if !is_archive_filename(data.component, &data.version, &data.archive)
-                || !is_firmware_member(data.component, &data.version, &data.firmware_member)
-                || data.path != expected_path
-            {
-                return Err(invalid("record fields"));
-            }
-            match (data.component, data.parser) {
-                (Component::Main, ArchiveParserKind::MainBinV1)
-                    if data.member_size == data.payload_size
-                        && data.member_sha256 == data.payload_sha256 => {}
-                (Component::Bluetooth, ArchiveParserKind::BluetoothPeV1)
-                    if data.payload_size <= MAX_BLUETOOTH_PAYLOAD_SIZE as u64
-                        && data.payload_size.is_multiple_of(512) => {}
-                _ => return Err(invalid("component/parser or payload bounds")),
-            }
+            validate_kk3_selection(data, component_path)
         }
     }
+}
+
+fn validate_measured_payload(data: &ArchiveSelectionData) -> Result<(), PackageError> {
+    if data.payload_size == 0
+        || data.payload_size > MAX_ARCHIVE_MEMBER_SIZE as u64
+        || !valid_sha256(&data.payload_sha256)
+    {
+        return Err(PackageError::InvalidArchiveSelection("record fields"));
+    }
     Ok(())
+}
+
+fn validate_bt_auto_selection(data: &ArchiveSelectionData) -> Result<(), PackageError> {
+    let invalid = PackageError::InvalidArchiveSelection;
+    if data.component != Component::Bluetooth {
+        return Err(invalid("component/parser or payload bounds"));
+    }
+    let product = data
+        .product_id
+        .as_deref()
+        .filter(|slug| valid_product_slug(slug))
+        .ok_or_else(|| invalid("product_id"))?;
+    if data.bt_signature.is_none() {
+        return Err(invalid("bt_signature"));
+    }
+    parse_canonical_version(Component::Bluetooth, &data.version)?;
+    let expected_path = format!("/{product}/bluetooth/v{}/{}", data.version, data.archive);
+    if !valid_raw_archive_filename(&data.archive)
+        || !valid_exe_member(&data.firmware_member)
+        || data.path != expected_path
+    {
+        return Err(invalid("record fields"));
+    }
+    if data.payload_size != 0 || !data.payload_sha256.is_empty() {
+        return Err(invalid("component/parser or payload bounds"));
+    }
+    Ok(())
+}
+
+fn validate_raw_bin_selection(
+    data: &ArchiveSelectionData,
+    component_path: &str,
+) -> Result<(), PackageError> {
+    let invalid = PackageError::InvalidArchiveSelection;
+    validate_measured_payload(data)?;
+    if data.bt_signature.is_some() {
+        return Err(invalid("bt_signature"));
+    }
+    let product = data
+        .product_id
+        .as_deref()
+        .filter(|slug| valid_product_slug(slug))
+        .ok_or_else(|| invalid("product_id"))?;
+    if !valid_raw_version(&data.version) {
+        return Err(invalid("version"));
+    }
+    let expected_path = format!(
+        "/{product}/{component_path}/v{}/{}",
+        data.version, data.archive
+    );
+    if !valid_raw_archive_filename(&data.archive)
+        || !valid_raw_bin_member(&data.firmware_member)
+        || data.path != expected_path
+    {
+        return Err(invalid("record fields"));
+    }
+    if data.member_size != data.payload_size || data.member_sha256 != data.payload_sha256 {
+        return Err(invalid("component/parser or payload bounds"));
+    }
+    Ok(())
+}
+
+fn validate_kk3_selection(
+    data: &ArchiveSelectionData,
+    component_path: &str,
+) -> Result<(), PackageError> {
+    let invalid = PackageError::InvalidArchiveSelection;
+    validate_measured_payload(data)?;
+    if data.parser == ArchiveParserKind::MainBinV1 && data.bt_signature.is_some() {
+        return Err(invalid("bt_signature"));
+    }
+    if data.product_id.as_deref().is_some_and(|id| id != "kk3-max") {
+        return Err(invalid("product_id"));
+    }
+    parse_canonical_version(data.component, &data.version)?;
+    let expected_path = format!(
+        "/kk3-max/{component_path}/v{}/{}",
+        data.version, data.archive
+    );
+    if !is_archive_filename(data.component, &data.version, &data.archive)
+        || !is_firmware_member(data.component, &data.version, &data.firmware_member)
+        || data.path != expected_path
+    {
+        return Err(invalid("record fields"));
+    }
+    match (data.component, data.parser) {
+        (Component::Main, ArchiveParserKind::MainBinV1)
+            if data.member_size == data.payload_size
+                && data.member_sha256 == data.payload_sha256 =>
+        {
+            Ok(())
+        }
+        (Component::Bluetooth, ArchiveParserKind::BluetoothPeV1)
+            if data.payload_size <= MAX_BLUETOOTH_PAYLOAD_SIZE as u64
+                && data.payload_size.is_multiple_of(512) =>
+        {
+            Ok(())
+        }
+        _ => Err(invalid("component/parser or payload bounds")),
+    }
 }
 
 fn valid_product_slug(value: &str) -> bool {
@@ -815,12 +963,20 @@ fn valid_raw_archive_filename(value: &str) -> bool {
 }
 
 fn valid_raw_bin_member(value: &str) -> bool {
+    valid_safe_member_with_ext(value, ".bin")
+}
+
+fn valid_exe_member(value: &str) -> bool {
+    valid_safe_member_with_ext(value, ".exe")
+}
+
+fn valid_safe_member_with_ext(value: &str, ext: &str) -> bool {
     !value.is_empty()
         && value.len() <= 1024
         && !value.starts_with('/')
         && !value.contains('\\')
         && !value.ends_with('/')
-        && value.to_ascii_lowercase().ends_with(".bin")
+        && value.to_ascii_lowercase().ends_with(ext)
         && value.split('/').all(|part| {
             !part.is_empty()
                 && part != "."
@@ -896,42 +1052,20 @@ fn read_bounded_zip_entry(
 fn try_extract_local_bt_pe(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     index: usize,
+    expected_signature: &[u8; 16],
 ) -> Result<Option<(Vec<u8>, u16, String)>, PackageError> {
     let exe = match read_bounded_zip_entry(archive, index) {
         Ok(data) => data,
         Err(PackageError::Size { .. } | PackageError::LocalPackage(_)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let Ok(image) = PeFile32::parse(exe.as_slice()) else {
-        return Ok(None);
-    };
-    let Ok(identity) = pe_bytes(&image, &exe, 0x17_32d0, 16) else {
-        return Ok(None);
-    };
-    if identity != crate::version::BT_SIGNATURE {
-        return Ok(None);
-    }
-    let (Ok(version_bytes), Ok(length_bytes)) = (
-        pe_bytes(&image, &exe, 0x17_32e0, 2),
-        pe_bytes(&image, &exe, 0x17_32e4, 4),
-    ) else {
-        return Ok(None);
-    };
-    let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
-    let length = u32::from_le_bytes([
-        length_bytes[0],
-        length_bytes[1],
-        length_bytes[2],
-        length_bytes[3],
-    ]) as usize;
-    if length == 0 || length > MAX_BLUETOOTH_PAYLOAD_SIZE || !length.is_multiple_of(512) {
-        return Ok(None);
-    }
-    let Ok(payload) = pe_bytes(&image, &exe, 0x17_32f0, length) else {
+    let Ok((payload, version)) =
+        extract_bluetooth_payload_auto(&exe, None, expected_signature, false)
+    else {
         return Ok(None);
     };
     let label = format!("{}.{:02}", version / 100, version % 100);
-    Ok(Some((payload.to_vec(), version, label)))
+    Ok(Some((payload, version, label)))
 }
 
 fn catalog_component_spec(
@@ -1277,13 +1411,19 @@ fn extract_bluetooth_payload(exe: &[u8], release: &Release) -> Result<Vec<u8>, P
     let target = release
         .bluetooth_version
         .ok_or(PackageError::EmbeddedMetadata)?;
-    extract_bluetooth_payload_for(exe, target, release.payload_size)
+    extract_bluetooth_payload_for(
+        exe,
+        target,
+        release.payload_size,
+        &crate::version::BT_SIGNATURE,
+    )
 }
 
 fn extract_bluetooth_payload_for(
     exe: &[u8],
     target: u16,
     payload_size: usize,
+    expected_signature: &[u8; 16],
 ) -> Result<Vec<u8>, PackageError> {
     if payload_size == 0
         || payload_size > MAX_BLUETOOTH_PAYLOAD_SIZE
@@ -1295,18 +1435,385 @@ fn extract_bluetooth_payload_for(
     let identity = pe_bytes(&image, exe, 0x17_32d0, 16)?;
     let version = pe_bytes(&image, exe, 0x17_32e0, 2)?;
     let length = pe_bytes(&image, exe, 0x17_32e4, 4)?;
-    // The reviewed 3.23, 3.24 and 5.07 programs share this layout and identical
-    // transport code. Version and payload size belong to the selected archive.
+    // The reviewed Bluetooth updater programs share this layout and identical
+    // transport code. Signature, version and payload size belong to the selected archive.
     let size: u32 = payload_size
         .try_into()
         .map_err(|_| PackageError::EmbeddedRange)?;
-    if identity != crate::version::BT_SIGNATURE
+    if identity != *expected_signature
         || version != target.to_le_bytes()
         || length != size.to_le_bytes()
     {
         return Err(PackageError::EmbeddedMetadata);
     }
     Ok(pe_bytes(&image, exe, 0x17_32f0, payload_size)?.to_vec())
+}
+
+fn extract_bluetooth_payload_auto(
+    exe: &[u8],
+    expected_version: Option<u16>,
+    expected_signature: &[u8; 16],
+    require_fot_magic: bool,
+) -> Result<(Vec<u8>, u16), PackageError> {
+    let image = PeFile32::parse(exe)?;
+    let identity = pe_bytes(&image, exe, 0x17_32d0, 16)?;
+    if identity != *expected_signature {
+        return Err(PackageError::EmbeddedMetadata);
+    }
+    let version_bytes = pe_bytes(&image, exe, 0x17_32e0, 2)?;
+    let length_bytes = pe_bytes(&image, exe, 0x17_32e4, 4)?;
+    let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
+    if let Some(expected) = expected_version
+        && version != expected
+    {
+        return Err(PackageError::EmbeddedMetadata);
+    }
+    let length = u32::from_le_bytes([
+        length_bytes[0],
+        length_bytes[1],
+        length_bytes[2],
+        length_bytes[3],
+    ]) as usize;
+    if length == 0 || length > MAX_BLUETOOTH_PAYLOAD_SIZE || !length.is_multiple_of(512) {
+        return Err(PackageError::EmbeddedMetadata);
+    }
+    let payload = pe_bytes(&image, exe, 0x17_32f0, length)?;
+    if require_fot_magic && !payload.starts_with(b"FOT\0") {
+        return Err(PackageError::EmbeddedMetadata);
+    }
+    Ok((payload.to_vec(), version))
+}
+
+const NS36_MAGIC: &[u8; 24] = b"GULIKIT_NS36_UPDATE_BIN\0";
+
+/// Universal 32x32 GF(2) linear chaining matrix rows for KK/Elves Main `.bin` images.
+///
+/// Unmixes adjacent 32-bit LE words via `u[k] = w[k] ^ apply_t(w[k - 1])`.
+const GULIKIT_T_ROWS: [u32; 32] = [
+    0x73d0_5000, // bit  0
+    0x8df7_5000, // bit  1
+    0x0b65_5000, // bit  2
+    0xf7d0_5000, // bit  3
+    0x7800_0000, // bit  4
+    0x8c83_5000, // bit  5
+    0x9cd3_5000, // bit  6
+    0x1be5_5000, // bit  7
+    0x4627_0000, // bit  8
+    0x0a44_5000, // bit  9
+    0x6523_5000, // bit 10
+    0x56a7_0000, // bit 11
+    0x9f80_5000, // bit 12
+    0x0410_0000, // bit 13
+    0x2c10_0000, // bit 14
+    0x9d23_5000, // bit 15
+    0x54d5_0000, // bit 16
+    0x3e77_0000, // bit 17
+    0x2221_5000, // bit 18
+    0xacd5_0000, // bit 19
+    0xe127_5000, // bit 20
+    0x1b65_5000, // bit 21
+    0x6036_5000, // bit 22
+    0xa644_5000, // bit 23
+    0x3ab6_0000, // bit 24
+    0x9b55_5000, // bit 25
+    0x29a0_0000, // bit 26
+    0xbed3_0000, // bit 27
+    0x36a1_5000, // bit 28
+    0x1d23_5000, // bit 29
+    0x4f94_5000, // bit 30
+    0x55a4_0000, // bit 31
+];
+
+fn apply_t(x: u32) -> u32 {
+    let mut out = 0_u32;
+    for (j, &row) in GULIKIT_T_ROWS.iter().enumerate() {
+        if (x & row).count_ones() & 1 != 0 {
+            out |= 1 << j;
+        }
+    }
+    out
+}
+
+fn unmix_word(prev: u32, cur: u32) -> u32 {
+    cur ^ apply_t(prev)
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, PackageError> {
+    let slice = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| PackageError::LocalPackage("firmware image is truncated".into()))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn validate_cortex_m_vectors(
+    payload: &[u8],
+    offset: usize,
+    label: &str,
+) -> Result<(), PackageError> {
+    let sp = read_u32_le(payload, offset)?;
+    let reset = read_u32_le(payload, offset + 4)?;
+    let irq0 = read_u32_le(payload, offset + 0x40)?;
+    if !(0x2000_0000..=0x2002_0000).contains(&sp) || !sp.is_multiple_of(4) {
+        return Err(PackageError::LocalPackage(format!(
+            "{label} firmware has invalid Cortex-M initial stack pointer 0x{sp:08x}"
+        )));
+    }
+    if reset & 1 == 0 || reset >= 0x0008_0000 {
+        return Err(PackageError::LocalPackage(format!(
+            "{label} firmware has invalid Cortex-M reset vector 0x{reset:08x}"
+        )));
+    }
+    if irq0 & 1 == 0 || irq0 >= 0x0008_0000 {
+        return Err(PackageError::LocalPackage(format!(
+            "{label} firmware has invalid Cortex-M IRQ0 vector 0x{irq0:08x}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_kk_elves_header(
+    payload: &[u8],
+    min_size: usize,
+    max_size: usize,
+    label: &str,
+    check_words: impl FnOnce(&[u32; 14]) -> Result<(), PackageError>,
+) -> Result<(), PackageError> {
+    if payload.len() < 64
+        || !payload.len().is_multiple_of(4)
+        || !(min_size..=max_size).contains(&payload.len())
+    {
+        return Err(PackageError::LocalPackage(format!(
+            "{label} firmware size {} is outside expected {min_size}..={max_size} 4-byte aligned bounds",
+            payload.len()
+        )));
+    }
+    let mut w = [0_u32; 14];
+    for (i, slot) in w.iter_mut().enumerate() {
+        *slot = read_u32_le(payload, i * 4)?;
+    }
+    check_words(&w)
+}
+
+fn canonical_product_id(product_id: &str) -> &str {
+    match product_id {
+        "kk3-max" => "ns39",
+        "kk3-pro" => "ns38",
+        "kk3-ns37" => "ns37",
+        "kk2t" => "ns09t",
+        "kingkong2" => "kingkong-2",
+        "kingkong2-pro" => "kingkong-2-pro",
+        "kingkong" => "kingkong-original",
+        "kingkong-pro" => "kingkong-pro-original",
+        "tt-pro" => "ns68",
+        "tt-max" => "ns69",
+        "elves" => "ns18",
+        "elves-pro" => "ns19",
+        "elves-2" => "ns58",
+        "elves-2-pro" => "ns59",
+        "goku-2" => "ns36",
+        "hyperlink-2-pc05" => "pc05",
+        "switch-2-dock-ns35" => "ns35",
+        other => other,
+    }
+}
+
+/// Validate static structural invariants for a product's raw `.bin` firmware payload.
+///
+/// Accepts either a catalog product ID (e.g. `"ns36"`, `"ns39"`) or an archive slug
+/// (e.g. `"goku-2"`, `"kk3-max"`). Hard checks are limited to RE-verified format,
+/// alignment, header, trailer, and vector-table invariants.
+///
+/// # Errors
+/// Returns [`PackageError::LocalPackage`] when the payload violates a structural invariant
+/// for its product family (truncated, wrong family, corrupted header/trailer, or cross-flash).
+pub fn validate_binary_structure(
+    product_id: &str,
+    component: Component,
+    payload: &[u8],
+) -> Result<(), PackageError> {
+    match canonical_product_id(product_id) {
+        "ns35" => validate_ns35_structure(payload),
+        "ns36" => validate_ns36_structure(payload),
+        "pc05" => validate_pc05_structure(payload),
+        "kk3-hyperlink-adapter" => validate_dg3_structure(payload),
+        "ns39" | "ns38" | "ns09t" | "ns59" if component == Component::Main => {
+            validate_gen2_main_structure(product_id, payload)
+        }
+        "kingkong-2"
+        | "kingkong-2-pro"
+        | "zen-pro"
+        | "kingkong-original"
+        | "kingkong-pro-original"
+        | "ns18"
+        | "ns19"
+            if component == Component::Main =>
+        {
+            validate_gen1_main_structure(product_id, payload)
+        }
+        "ns58" if component == Component::Main => validate_ns58_main_structure(payload),
+        "ns68" | "ns69" | "es" | "es-pro" | "es-max" => validate_tt_es_bounds(product_id, payload),
+        _ => Ok(()),
+    }
+}
+
+fn validate_ns35_structure(payload: &[u8]) -> Result<(), PackageError> {
+    let app_slice = crate::ns35::extract_app_payload(payload)
+        .map_err(|error| PackageError::LocalPackage(error.to_string()))?;
+    crate::ns35::verify_app_trailer(app_slice)
+        .map_err(|error| PackageError::LocalPackage(error.to_string()))?;
+    Ok(())
+}
+
+fn validate_ns36_structure(payload: &[u8]) -> Result<(), PackageError> {
+    if !(32 * 1024..=512 * 1024).contains(&payload.len()) || payload.len() < 0x1_c004 {
+        return Err(PackageError::LocalPackage(format!(
+            "NS36 firmware size {} is outside expected 32..=512 KiB bounds",
+            payload.len()
+        )));
+    }
+    if !payload.starts_with(NS36_MAGIC) {
+        return Err(PackageError::LocalPackage(
+            "NS36 firmware is missing the GULIKIT_NS36_UPDATE_BIN header".into(),
+        ));
+    }
+    let len1 = read_u32_le(payload, 0x20)? as usize;
+    let len2 = read_u32_le(payload, 0x24)? as usize;
+    let sec1_ok = len1 > 0
+        && 0x1000_usize
+            .checked_add(len1)
+            .is_some_and(|end| end <= 0x1_c000);
+    let sec2_ok = len2 > 0
+        && 0x1_c000_usize
+            .checked_add(len2)
+            .is_some_and(|end| end <= payload.len());
+    if !sec1_ok || !sec2_ok {
+        return Err(PackageError::LocalPackage(
+            "NS36 firmware section lengths are out of bounds".into(),
+        ));
+    }
+    if payload[0x28..0x1000].iter().any(|&b| b != 0xff) {
+        return Err(PackageError::LocalPackage(
+            "NS36 firmware header padding (0x28..0x1000) must be 0xFF".into(),
+        ));
+    }
+    validate_cortex_m_vectors(payload, 0x1000, "NS36")?;
+    let rv_entry = read_u32_le(payload, 0x1_c000)?;
+    if rv_entry & 0x7f != 0x6f {
+        return Err(PackageError::LocalPackage(format!(
+            "NS36 coprocessor entry 0x{rv_entry:08x} at 0x1c000 is not a RISC-V JAL instruction"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_pc05_structure(payload: &[u8]) -> Result<(), PackageError> {
+    if !(32 * 1024..=512 * 1024).contains(&payload.len()) || !payload.len().is_multiple_of(4) {
+        return Err(PackageError::LocalPackage(format!(
+            "PC05 firmware size {} is outside expected 32..=512 KiB 4-byte aligned bounds",
+            payload.len()
+        )));
+    }
+    if payload.starts_with(NS36_MAGIC) {
+        return Err(PackageError::LocalPackage(
+            "firmware carries an NS36 header and cannot be used for PC05".into(),
+        ));
+    }
+    validate_cortex_m_vectors(payload, 0, "PC05")?;
+    if !contains_bytes(payload, b"GuliKit PC05") {
+        return Err(PackageError::LocalPackage(
+            "PC05 firmware is missing the 'GuliKit PC05' model marker".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_dg3_structure(payload: &[u8]) -> Result<(), PackageError> {
+    if !(32 * 1024..=512 * 1024).contains(&payload.len()) || !payload.len().is_multiple_of(4) {
+        return Err(PackageError::LocalPackage(format!(
+            "DG3 firmware size {} is outside expected 32..=512 KiB 4-byte aligned bounds",
+            payload.len()
+        )));
+    }
+    if payload.starts_with(NS36_MAGIC) || contains_bytes(payload, b"GuliKit PC05") {
+        return Err(PackageError::LocalPackage(
+            "firmware belongs to another adapter (NS36/PC05) and cannot be used for DG3".into(),
+        ));
+    }
+    validate_cortex_m_vectors(payload, 0, "DG3")?;
+    if !contains_bytes(payload, b"GuliKit USB Dongle") && !contains_bytes(payload, b"BR6000") {
+        return Err(PackageError::LocalPackage(
+            "DG3 firmware is missing expected 'GuliKit USB Dongle' or 'BR6000' marker".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_gen2_main_structure(product_id: &str, payload: &[u8]) -> Result<(), PackageError> {
+    validate_kk_elves_header(payload, 36 * 1024, 64 * 1024, product_id, |w| {
+        for k in [4, 5, 6, 7, 8, 9, 10, 12, 13] {
+            let u = unmix_word(w[k - 1], w[k]);
+            if u != 0 {
+                return Err(PackageError::LocalPackage(format!(
+                    "{product_id} Main firmware failed Gen-2 vector invariant at word {k} (got 0x{u:08x}, expected 0)"
+                )));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn validate_gen1_main_structure(product_id: &str, payload: &[u8]) -> Result<(), PackageError> {
+    validate_kk_elves_header(payload, 16 * 1024, 40 * 1024, product_id, |w| {
+        let u4 = unmix_word(w[3], w[4]);
+        if u4 != 0xffff_fdff {
+            return Err(PackageError::LocalPackage(format!(
+                "{product_id} Main firmware failed Gen-1 vector invariant at word 4 (got 0x{u4:08x}, expected 0xfffffdff)"
+            )));
+        }
+        for k in [5, 6, 7, 8, 9, 10, 13] {
+            let u = unmix_word(w[k - 1], w[k]);
+            if u != 0x40f5_e239 {
+                return Err(PackageError::LocalPackage(format!(
+                    "{product_id} Main firmware failed Gen-1 vector invariant at word {k} (got 0x{u:08x}, expected 0x40f5e239)"
+                )));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn validate_ns58_main_structure(payload: &[u8]) -> Result<(), PackageError> {
+    validate_kk_elves_header(payload, 36 * 1024, 64 * 1024, "ns58", |w| {
+        for k in [7, 8, 9, 10, 13] {
+            let u = unmix_word(w[k - 1], w[k]);
+            if u != 0 {
+                return Err(PackageError::LocalPackage(format!(
+                    "NS58 Main firmware failed Elves 2 vector invariant at word {k} (got 0x{u:08x}, expected 0)"
+                )));
+            }
+        }
+        if unmix_word(w[3], w[4]) == 0 {
+            return Err(PackageError::LocalPackage(
+                "NS58 Main firmware failed Elves 2 vector invariant (word 4 must be non-zero)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    })
+}
+
+fn validate_tt_es_bounds(product_id: &str, payload: &[u8]) -> Result<(), PackageError> {
+    if !(16_384..=262_144).contains(&payload.len()) || !payload.len().is_multiple_of(4) {
+        return Err(PackageError::LocalPackage(format!(
+            "{product_id} firmware size {} is outside expected 16..=256 KiB 4-byte aligned bounds",
+            payload.len()
+        )));
+    }
+    Ok(())
 }
 
 fn parse_bluetooth_version(version: &str) -> Result<u16, PackageError> {
@@ -1340,6 +1847,7 @@ mod tests {
             payload_sha256: hex::encode(Sha256::digest(member)),
             source_url: "https://www.gulikit.com/newsinfo/887152.html".into(),
             parser: ArchiveParserKind::MainBinV1,
+            bt_signature: None,
         })
         .unwrap()
     }
@@ -1361,6 +1869,7 @@ mod tests {
             payload_sha256: hex::encode(Sha256::digest(payload)),
             source_url: "https://www.gulikit.com/newsinfo/887152.html".into(),
             parser: ArchiveParserKind::BluetoothPeV1,
+            bt_signature: None,
         })
         .unwrap()
     }
@@ -1373,7 +1882,18 @@ mod tests {
     }
 
     fn synthetic_bt_pe(version: u16, size: usize) -> Vec<u8> {
-        let mut bytes = vec![0; 0x800];
+        synthetic_bt_pe_with_sig(&crate::version::BT_SIGNATURE, version, size, false)
+    }
+
+    fn synthetic_bt_pe_with_sig(
+        sig: &[u8; 16],
+        version: u16,
+        size: usize,
+        fot_magic: bool,
+    ) -> Vec<u8> {
+        let total = 0x600 + size;
+        let data_size = u32::try_from(total - 0x200).unwrap();
+        let mut bytes = vec![0; total];
         bytes[..2].copy_from_slice(b"MZ");
         bytes[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
         bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
@@ -1383,15 +1903,94 @@ mod tests {
         bytes[0x98..0x9a].copy_from_slice(&0x10b_u16.to_le_bytes());
         let section = 0x178;
         bytes[section..section + 5].copy_from_slice(b".data");
-        bytes[section + 8..section + 12].copy_from_slice(&0x600_u32.to_le_bytes());
+        bytes[section + 8..section + 12].copy_from_slice(&data_size.to_le_bytes());
         bytes[section + 12..section + 16].copy_from_slice(&0x17_3000_u32.to_le_bytes());
-        bytes[section + 16..section + 20].copy_from_slice(&0x600_u32.to_le_bytes());
+        bytes[section + 16..section + 20].copy_from_slice(&data_size.to_le_bytes());
         bytes[section + 20..section + 24].copy_from_slice(&0x200_u32.to_le_bytes());
-        bytes[0x4d0..0x4e0].copy_from_slice(&crate::version::BT_SIGNATURE);
+        bytes[0x4d0..0x4e0].copy_from_slice(sig);
         bytes[0x4e0..0x4e2].copy_from_slice(&version.to_le_bytes());
         bytes[0x4e4..0x4e8].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
         bytes[0x4f0..0x4f0 + size].fill(0xa5);
+        if fot_magic && size >= 4 {
+            bytes[0x4f0..0x4f4].copy_from_slice(b"FOT\0");
+        }
         bytes
+    }
+
+    fn mix_chain(u_words: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(u_words.len() * 4);
+        let mut prev = 0_u32;
+        for (i, &u) in u_words.iter().enumerate() {
+            let w = if i == 0 { u } else { u ^ apply_t(prev) };
+            out.extend_from_slice(&w.to_le_bytes());
+            prev = w;
+        }
+        out
+    }
+
+    fn synthetic_gen2_main(size: usize) -> Vec<u8> {
+        let mut u = vec![0_u32; size / 4];
+        u[0] = 0xeb01_abfc;
+        u[1] = 0xe5e7_7015;
+        mix_chain(&u)
+    }
+
+    fn synthetic_gen1_main(size: usize) -> Vec<u8> {
+        let mut u = vec![0_u32; size / 4];
+        u[0] = 0x9d8c_7bda;
+        u[1] = 0xc82d_cc2d;
+        u[4] = 0xffff_fdff;
+        for k in [5, 6, 7, 8, 9, 10, 13] {
+            u[k] = 0x40f5_e239;
+        }
+        mix_chain(&u)
+    }
+
+    fn synthetic_ns58_main(size: usize) -> Vec<u8> {
+        let mut u = vec![0_u32; size / 4];
+        u[0] = 0xad78_ea06;
+        u[1] = 0x3374_c4a5;
+        u[4] = 0xc463_065f;
+        mix_chain(&u)
+    }
+
+    fn synthetic_pc05(size: usize) -> Vec<u8> {
+        let mut buf = vec![0_u8; size];
+        buf[0..4].copy_from_slice(&0x2000_0000_u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x0000_0231_u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(&0x0001_0a81_u32.to_le_bytes());
+        buf[0x100..0x100 + 12].copy_from_slice(b"GuliKit PC05");
+        buf
+    }
+
+    fn synthetic_dg3(size: usize) -> Vec<u8> {
+        let mut buf = vec![0_u8; size];
+        buf[0..4].copy_from_slice(&0x2000_ee88_u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x0000_0225_u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(&0x0001_0a69_u32.to_le_bytes());
+        buf[0x100..0x100 + 18].copy_from_slice(b"GuliKit USB Dongle");
+        buf
+    }
+
+    fn synthetic_ns36() -> Vec<u8> {
+        let mut buf = vec![0xff_u8; 0x2_0000];
+        buf[..24].copy_from_slice(NS36_MAGIC);
+        buf[0x20..0x24].copy_from_slice(&0x1_0000_u32.to_le_bytes());
+        buf[0x24..0x28].copy_from_slice(&0x0_2000_u32.to_le_bytes());
+        buf[0x1000..0x1004].copy_from_slice(&0x2000_0000_u32.to_le_bytes());
+        buf[0x1004..0x1008].copy_from_slice(&0x0000_0231_u32.to_le_bytes());
+        buf[0x1040..0x1044].copy_from_slice(&0x0001_0a81_u32.to_le_bytes());
+        buf[0x1_c000..0x1_c004].copy_from_slice(&0x7600_006f_u32.to_le_bytes());
+        buf
+    }
+
+    fn synthetic_ns35() -> Vec<u8> {
+        let mut buf = vec![0_u8; crate::ns35::FULL_IMAGE_SIZE];
+        let crc_start = crate::ns35::APP_SLICE_OFFSET + crate::ns35::TRAILER_CRC_START;
+        let crc_end = crate::ns35::APP_SLICE_OFFSET + crate::ns35::TRAILER_CRC_END;
+        let crc = crate::ns35::crc32_jamcrc(&buf[crc_start..crc_end]);
+        buf[crc_end..crc_end + 4].copy_from_slice(&crc.to_le_bytes());
+        buf
     }
 
     #[test]
@@ -1499,6 +2098,7 @@ mod tests {
                 },
                 source_url: "https://www.gulikit.com/newsinfo/887152.html".into(),
                 parser,
+                bt_signature: None,
             };
             assert!(
                 ArchiveSelection::try_from(data.clone()).is_ok(),
@@ -1685,14 +2285,15 @@ mod tests {
             payload_sha256: hex::encode(Sha256::digest(member)),
             source_url: "https://www.gulikit.com/newsinfo/887152.html".into(),
             parser: ArchiveParserKind::RawBinV1,
+            bt_signature: None,
         })
         .unwrap()
     }
 
     #[test]
     fn raw_bin_v1_verifies_non_kk3_archive_records_and_round_trips_product_id() {
-        let member = b"raw kk3 pro firmware payload";
-        let archive = zip_member("NS38_KK3_PRO_V5.8.bin", member);
+        let member = synthetic_gen2_main(48 * 1024);
+        let archive = zip_member("NS38_KK3_PRO_V5.8.bin", &member);
         let selection = raw_bin_selection(
             "kk3-pro",
             Component::Main,
@@ -1700,10 +2301,10 @@ mod tests {
             "KK3_NS38_NS39_V5.8.zip",
             "NS38_KK3_PRO_V5.8.bin",
             &archive,
-            member,
+            &member,
         );
         let package = VerifiedPackage::inspect_selected(&archive, &selection).unwrap();
-        assert_eq!(package.payload(), member);
+        assert_eq!(package.payload(), member.as_slice());
         assert_eq!(package.info().product_id.as_deref(), Some("kk3-pro"));
         assert!(package.info().matches_archive_selection(&selection));
 
@@ -1730,10 +2331,23 @@ mod tests {
             &bt_archive,
             bt_member,
         );
-        let bt_pkg = VerifiedPackage::inspect_selected(&bt_archive, &bt_selection).unwrap();
-        assert_eq!(bt_pkg.payload(), bt_member);
+        let bt_pkg = VerifiedPackage::inspect_selected(&bt_archive, &bt_selection);
+        assert!(bt_pkg.is_err(), "invalid PC05 bytes must be rejected");
+        let valid_pc05 = synthetic_pc05(40 * 1024);
+        let pc05_archive = zip_member("nested/board.BIN", &valid_pc05);
+        let pc05_selection = raw_bin_selection(
+            "hyperlink-2-pc05",
+            Component::Main,
+            "2.0",
+            "Hyperlink2_V2.0.zip",
+            "nested/board.BIN",
+            &pc05_archive,
+            &valid_pc05,
+        );
+        let pc05_pkg = VerifiedPackage::inspect_selected(&pc05_archive, &pc05_selection).unwrap();
+        assert_eq!(pc05_pkg.payload(), valid_pc05.as_slice());
         assert_eq!(
-            bt_pkg.info().product_id.as_deref(),
+            pc05_pkg.info().product_id.as_deref(),
             Some("hyperlink-2-pc05")
         );
     }
@@ -1791,22 +2405,23 @@ mod tests {
 
     #[test]
     fn inspect_untested_local_handles_raw_bin_and_single_bin_zip() {
-        let raw = b"raw local firmware image";
+        let raw_pc05 = synthetic_pc05(40 * 1024);
         let pkg = VerifiedPackage::inspect_untested_local(
-            raw,
+            &raw_pc05,
             "Hyperlink2_PC05_V2.0.bin",
             "pc05",
             Some("PC05"),
             Component::Main,
         )
         .unwrap();
-        assert_eq!(pkg.payload(), raw);
+        assert_eq!(pkg.payload(), raw_pc05.as_slice());
         assert_eq!(pkg.info().product_id.as_deref(), Some("pc05"));
         assert_eq!(pkg.info().version, "2.0");
         assert_eq!(pkg.info().source_url, "local://untested");
 
+        let raw_ns35 = synthetic_ns35();
         let no_ver = VerifiedPackage::inspect_untested_local(
-            raw,
+            &raw_ns35,
             "NS35_custom_firmware.bin",
             "ns35",
             Some("NS35"),
@@ -1818,7 +2433,7 @@ mod tests {
         let zip = zip_members(&[
             ("__MACOSX/._Dock_NS35_V05.bin", b"appledouble"),
             ("._hidden.bin", b"appledouble"),
-            ("Dock_NS35_V05.bin", raw),
+            ("Dock_NS35_V05.bin", &raw_ns35),
         ]);
         let zip_pkg = VerifiedPackage::inspect_untested_local(
             &zip,
@@ -1828,7 +2443,7 @@ mod tests {
             Component::Main,
         )
         .unwrap();
-        assert_eq!(zip_pkg.payload(), raw);
+        assert_eq!(zip_pkg.payload(), raw_ns35.as_slice());
         assert_eq!(zip_pkg.info().member, "Dock_NS35_V05.bin");
         assert_eq!(zip_pkg.info().version, "05");
         assert_eq!(
@@ -1839,11 +2454,11 @@ mod tests {
 
     #[test]
     fn inspect_untested_local_disambiguates_multi_bin_zip_by_model_code() {
-        let ns38_bytes = b"kk3 pro payload";
-        let ns39_bytes = b"kk3 max payload";
+        let ns38_bytes = synthetic_gen2_main(48 * 1024);
+        let ns39_bytes = synthetic_gen2_main(50 * 1024);
         let archive = zip_members(&[
-            ("NS38_KK3_PRO_V5.8.bin", ns38_bytes),
-            ("NS39_KK3_MAX_V5.9.bin", ns39_bytes),
+            ("NS38_KK3_PRO_V5.8.bin", &ns38_bytes),
+            ("NS39_KK3_MAX_V5.9.bin", &ns39_bytes),
             ("__MACOSX/._NS38_KK3_PRO_V5.8.bin", b"junk"),
         ]);
 
@@ -1855,7 +2470,7 @@ mod tests {
             Component::Main,
         )
         .unwrap();
-        assert_eq!(pro.payload(), ns38_bytes);
+        assert_eq!(pro.payload(), ns38_bytes.as_slice());
         assert_eq!(pro.info().member, "NS38_KK3_PRO_V5.8.bin");
         assert_eq!(pro.info().version, "5.8");
 
@@ -1867,12 +2482,17 @@ mod tests {
             Component::Main,
         )
         .unwrap();
-        assert_eq!(max.payload(), ns39_bytes);
+        assert_eq!(max.payload(), ns39_bytes.as_slice());
         assert_eq!(max.info().member, "NS39_KK3_MAX_V5.9.bin");
         assert_eq!(max.info().version, "5.9");
 
         // Token boundary keeps NS09 from matching NS09T when both exist.
-        let ns09_archive = zip_members(&[("NS09_V2.0.bin", b"ns09"), ("NS09T_V2.0.bin", b"ns09t")]);
+        let ns09_bytes = synthetic_gen1_main(28 * 1024);
+        let kk2t_bytes = synthetic_gen2_main(44 * 1024);
+        let ns09_archive = zip_members(&[
+            ("NS09_V2.0.bin", &ns09_bytes),
+            ("NS09T_V2.0.bin", &kk2t_bytes),
+        ]);
         let ns09 = VerifiedPackage::inspect_untested_local(
             &ns09_archive,
             "bundle.zip",
@@ -1881,7 +2501,7 @@ mod tests {
             Component::Main,
         )
         .unwrap();
-        assert_eq!(ns09.payload(), b"ns09");
+        assert_eq!(ns09.payload(), ns09_bytes.as_slice());
 
         // Ambiguous / unmatched multi-BIN ZIP lists the discovered .bin members.
         let err = VerifiedPackage::inspect_untested_local(
@@ -1971,16 +2591,19 @@ mod tests {
 
     #[test]
     fn inspect_untested_local_selects_exact_es_variant_and_rejects_cross_model_bins() {
+        let es_base = vec![0x11_u8; 74_656];
+        let es_pro = vec![0x22_u8; 75_440];
+        let es_max = vec![0x33_u8; 76_640];
         let es_archive = zip_members(&[
-            ("ES_V4.6.bin", b"es-base"),
-            ("ES_PRO_V4.6.bin", b"es-pro"),
-            ("ES_MAX_V4.6.bin", b"es-max"),
+            ("ES_V4.6.bin", &es_base),
+            ("ES_PRO_V4.6.bin", &es_pro),
+            ("ES_MAX_V4.6.bin", &es_max),
         ]);
 
         for (product_id, expected_member, expected_bytes) in [
-            ("es", "ES_V4.6.bin", &b"es-base"[..]),
-            ("es-pro", "ES_PRO_V4.6.bin", &b"es-pro"[..]),
-            ("es-max", "ES_MAX_V4.6.bin", &b"es-max"[..]),
+            ("es", "ES_V4.6.bin", es_base.as_slice()),
+            ("es-pro", "ES_PRO_V4.6.bin", es_pro.as_slice()),
+            ("es-max", "ES_MAX_V4.6.bin", es_max.as_slice()),
         ] {
             let pkg = VerifiedPackage::inspect_untested_local(
                 &es_archive,
@@ -2071,5 +2694,205 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn bluetooth_pe_auto_v1_supports_all_three_signatures_and_rejects_mismatches() {
+        for (product_slug, version_str, version_u16, member, sig) in [
+            (
+                "kk3-pro",
+                "5.07",
+                507_u16,
+                "GuliKit_NS38_NS39_NS59_BT_V5.07.exe",
+                crate::version::BT_SIGNATURE,
+            ),
+            (
+                "elves-2-pro",
+                "5.07",
+                507_u16,
+                "GuliKit_NS38_NS39_NS59_BT_V5.07.exe",
+                crate::version::BT_SIGNATURE,
+            ),
+            (
+                "kk3-ns37",
+                "3.23",
+                323_u16,
+                "GuliKit_KK3_NS37_BT_V3.23.exe",
+                crate::version::BT_SIGNATURE_NS37,
+            ),
+            (
+                "kk2t",
+                "6.06",
+                606_u16,
+                "KK2T_NS09T_BT_V6.06.exe",
+                crate::version::BT_SIGNATURE_NS09T,
+            ),
+            (
+                "kingkong2",
+                "1.19",
+                119_u16,
+                "GuliKit_KingKong2_NS08_NS09_V1.19.exe",
+                crate::version::BT_SIGNATURE,
+            ),
+        ] {
+            let exe = synthetic_bt_pe_with_sig(&sig, version_u16, 1024, true);
+            let archive_name = member.replace(".exe", ".zip");
+            let archive = zip_member(member, &exe);
+            let selection = ArchiveSelection::try_from(ArchiveSelectionData {
+                archive_revision: "0123456789abcdef0123456789abcdef01234567".into(),
+                path: format!("/{product_slug}/bluetooth/v{version_str}/{archive_name}"),
+                product_id: Some(product_slug.into()),
+                component: Component::Bluetooth,
+                version: version_str.into(),
+                archive: archive_name,
+                archive_size: archive.len() as u64,
+                archive_sha256: hex::encode(Sha256::digest(&archive)),
+                firmware_member: member.into(),
+                member_size: exe.len() as u64,
+                member_sha256: hex::encode(Sha256::digest(&exe)),
+                payload_size: 0,
+                payload_sha256: String::new(),
+                source_url: "https://www.gulikit.com/newsinfo/915900.html".into(),
+                parser: ArchiveParserKind::BluetoothPeAutoV1,
+                bt_signature: Some(sig),
+            })
+            .unwrap();
+            let pkg = VerifiedPackage::inspect_selected(&archive, &selection).unwrap();
+            assert_eq!(pkg.bluetooth_signature(), Some(sig));
+            assert_eq!(pkg.bluetooth_version(), Some(version_u16));
+            assert_eq!(pkg.payload().len(), 1024);
+            assert!(pkg.payload().starts_with(b"FOT\0"));
+            assert!(pkg.info().matches_archive_selection(&selection));
+
+            // Round-trip selection JSON preserves bt_signature.
+            let encoded = serde_json::to_value(&selection).unwrap();
+            let decoded: ArchiveSelection = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, selection);
+        }
+    }
+
+    #[test]
+    fn bluetooth_pe_auto_v1_rejects_bad_signature_or_missing_fot_and_loads_local_exe() {
+        let bad_sig_exe = synthetic_bt_pe_with_sig(&crate::version::BT_SIGNATURE, 323, 512, true);
+        let bad_sig_zip = zip_member("GuliKit_KK3_NS37_BT_V3.23.exe", &bad_sig_exe);
+        let ns37_sel = ArchiveSelection::try_from(ArchiveSelectionData {
+            archive_revision: "0123456789abcdef0123456789abcdef01234567".into(),
+            path: "/kk3-ns37/bluetooth/v3.23/GuliKit_KK3_NS37_BT_V3.23.zip".into(),
+            product_id: Some("kk3-ns37".into()),
+            component: Component::Bluetooth,
+            version: "3.23".into(),
+            archive: "GuliKit_KK3_NS37_BT_V3.23.zip".into(),
+            archive_size: bad_sig_zip.len() as u64,
+            archive_sha256: hex::encode(Sha256::digest(&bad_sig_zip)),
+            firmware_member: "GuliKit_KK3_NS37_BT_V3.23.exe".into(),
+            member_size: bad_sig_exe.len() as u64,
+            member_sha256: hex::encode(Sha256::digest(&bad_sig_exe)),
+            payload_size: 0,
+            payload_sha256: String::new(),
+            source_url: "https://www.gulikit.com/newsinfo/915900.html".into(),
+            parser: ArchiveParserKind::BluetoothPeAutoV1,
+            bt_signature: Some(crate::version::BT_SIGNATURE_NS37),
+        })
+        .unwrap();
+        assert!(VerifiedPackage::inspect_selected(&bad_sig_zip, &ns37_sel).is_err());
+
+        let no_fot_exe =
+            synthetic_bt_pe_with_sig(&crate::version::BT_SIGNATURE_NS37, 323, 512, false);
+        let no_fot_zip = zip_member("GuliKit_KK3_NS37_BT_V3.23.exe", &no_fot_exe);
+        let no_fot_sel = ArchiveSelection::try_from(ArchiveSelectionData {
+            archive_size: no_fot_zip.len() as u64,
+            archive_sha256: hex::encode(Sha256::digest(&no_fot_zip)),
+            member_size: no_fot_exe.len() as u64,
+            member_sha256: hex::encode(Sha256::digest(&no_fot_exe)),
+            ..ns37_sel.data().clone()
+        })
+        .unwrap();
+        assert!(VerifiedPackage::inspect_selected(&no_fot_zip, &no_fot_sel).is_err());
+
+        // Local .exe files work with per-product signatures.
+        let kk2t_exe =
+            synthetic_bt_pe_with_sig(&crate::version::BT_SIGNATURE_NS09T, 606, 512, true);
+        let local_kk2t = VerifiedPackage::inspect_untested_local(
+            &kk2t_exe,
+            "KK2T_NS09T_BT_V6.06.exe",
+            "ns09t",
+            Some("NS09T"),
+            Component::Bluetooth,
+        )
+        .unwrap();
+        assert_eq!(local_kk2t.info().version, "6.06");
+        assert_eq!(
+            local_kk2t.bluetooth_signature(),
+            Some(crate::version::BT_SIGNATURE_NS09T)
+        );
+    }
+
+    #[test]
+    fn binary_structural_validation_accepts_valid_families_and_rejects_cross_family() {
+        let ns35 = synthetic_ns35();
+        let ns36 = synthetic_ns36();
+        let pc05 = synthetic_pc05(88_392);
+        let dg3 = synthetic_dg3(134_744);
+        let gen1 = synthetic_gen1_main(28_016);
+        let gen2 = synthetic_gen2_main(51_500);
+        let ns58 = synthetic_ns58_main(51_188);
+        let tt = vec![0x5a_u8; 53_232];
+        let es = vec![0x5a_u8; 74_656];
+
+        assert!(validate_binary_structure("ns35", Component::Main, &ns35).is_ok());
+        assert!(validate_binary_structure("switch-2-dock-ns35", Component::Main, &ns35).is_ok());
+        assert!(validate_binary_structure("ns36", Component::Main, &ns36).is_ok());
+        assert!(validate_binary_structure("goku-2", Component::Main, &ns36).is_ok());
+        assert!(validate_binary_structure("pc05", Component::Main, &pc05).is_ok());
+        assert!(validate_binary_structure("hyperlink-2-pc05", Component::Main, &pc05).is_ok());
+        assert!(validate_binary_structure("kk3-hyperlink-adapter", Component::Main, &dg3).is_ok());
+        for id in ["kingkong-2", "kingkong-2-pro", "zen-pro", "ns18", "ns19"] {
+            assert!(
+                validate_binary_structure(id, Component::Main, &gen1).is_ok(),
+                "{id}"
+            );
+        }
+        for id in ["ns39", "ns38", "ns09t", "ns59", "kk3-max", "kk3-pro"] {
+            assert!(
+                validate_binary_structure(id, Component::Main, &gen2).is_ok(),
+                "{id}"
+            );
+        }
+        assert!(validate_binary_structure("ns58", Component::Main, &ns58).is_ok());
+        assert!(validate_binary_structure("elves-2", Component::Main, &ns58).is_ok());
+        assert!(validate_binary_structure("ns68", Component::Main, &tt).is_ok());
+        assert!(validate_binary_structure("ns69", Component::Bluetooth, &tt).is_ok());
+        assert!(validate_binary_structure("es", Component::Main, &es).is_ok());
+        assert!(validate_binary_structure("es-pro", Component::Main, &es).is_ok());
+        assert!(validate_binary_structure("es-max", Component::Main, &es).is_ok());
+
+        // Cross-family rejections.
+        assert!(validate_binary_structure("pc05", Component::Main, &dg3).is_err());
+        assert!(validate_binary_structure("pc05", Component::Main, &ns36).is_err());
+        assert!(
+            validate_binary_structure("kk3-hyperlink-adapter", Component::Main, &pc05).is_err()
+        );
+        assert!(
+            validate_binary_structure("kk3-hyperlink-adapter", Component::Main, &ns36).is_err()
+        );
+        assert!(validate_binary_structure("ns36", Component::Main, &pc05).is_err());
+        assert!(validate_binary_structure("ns35", Component::Main, &ns36).is_err());
+        assert!(validate_binary_structure("ns39", Component::Main, &gen1).is_err());
+        assert!(validate_binary_structure("ns39", Component::Main, &ns58).is_err());
+        assert!(validate_binary_structure("kingkong-2", Component::Main, &gen2).is_err());
+        assert!(validate_binary_structure("ns58", Component::Main, &gen2).is_err());
+        assert!(validate_binary_structure("ns58", Component::Main, &gen1).is_err());
+
+        // Corrupted NS35 trailer, NS36 padding, and misaligned TT/ES fail.
+        let mut bad_ns35 = ns35;
+        bad_ns35[crate::ns35::FULL_IMAGE_SIZE - 1] ^= 1;
+        assert!(validate_binary_structure("ns35", Component::Main, &bad_ns35).is_err());
+
+        let mut bad_ns36 = ns36;
+        bad_ns36[0x100] = 0x00;
+        assert!(validate_binary_structure("ns36", Component::Main, &bad_ns36).is_err());
+
+        assert!(validate_binary_structure("ns68", Component::Main, &vec![0; 53_233]).is_err());
+        assert!(validate_binary_structure("es", Component::Main, &vec![0; 1024]).is_err());
     }
 }

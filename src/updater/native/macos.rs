@@ -13,7 +13,7 @@ use gulikit_core::{
         update_bluetooth_with_progress, update_main_untested_with_progress,
         update_main_with_progress, verify_restart,
     },
-    version::{MainVersion, VersionDecision, bluetooth_info},
+    version::{BT_SIGNATURE, BluetoothVersion, MainVersion, VersionDecision},
 };
 use gulikit_platform::journal::{
     ReceiptOwner, Recorded, create_host_record, finalize_record, finalize_record_for_owner,
@@ -491,23 +491,27 @@ impl Interactive {
                 mass_storage_override: false,
                 product_id,
             } => {
-                if let Some(spec) =
-                    resolve_component_spec(product_id.as_deref(), Component::Bluetooth)?
-                {
+                let spec = resolve_component_spec(product_id.as_deref(), Component::Bluetooth)?;
+                if let Some(spec) = spec {
                     enforce_transport(spec, Component::Bluetooth, false)?;
                 }
+                let expected_signature = spec
+                    .and_then(|spec| spec.bt_signature)
+                    .unwrap_or(BT_SIGNATURE);
                 let (port, raw) = inspect_retaining_port(
                     &mut self.inspected,
                     || Ok(Session::open(confirm_ns39, Component::Bluetooth)?.bluetooth()?),
                     |port| {
                         let raw = port.read_info()?;
-                        bluetooth_info(&raw).map_err(|error| error.to_string())?;
+                        BluetoothVersion::parse_with_signature(&raw, &expected_signature)
+                            .map_err(|error| error.to_string())?;
                         Ok(raw)
                     },
                     BluetoothPort::finish,
                     cancelled,
                 )?;
-                let version = bluetooth_info(&raw).map_err(|error| error.to_string())?;
+                let version = BluetoothVersion::parse_with_signature(&raw, &expected_signature)
+                    .map_err(|error| error.to_string())?;
                 let value = json!({"component":Component::Bluetooth,"installed_version":version.to_string(),"decision":version.decision(),"raw_version_bytes":raw,"qualified_bot_lun":port.qualified_lun(),"cleanup_errors":[],"target":port.target(),"identity_provenance":super::super::IDENTITY_PROVENANCE});
                 Ok(value)
             }
@@ -949,10 +953,14 @@ fn probe(
             let cleanup_errors: Vec<_> = cleanup.err().into_iter().collect();
             let raw =
                 raw.map_err(|error| AppError::from(error).with_cleanup(cleanup_errors.clone()))?;
-            let version = bluetooth_info(&raw).map_err(|error| {
-                AppError::from(format!("{error}; raw={raw:02x?}"))
-                    .with_cleanup(cleanup_errors.clone())
-            })?;
+            let expected_signature = spec
+                .and_then(|spec| spec.bt_signature)
+                .unwrap_or(BT_SIGNATURE);
+            let version = BluetoothVersion::parse_with_signature(&raw, &expected_signature)
+                .map_err(|error| {
+                    AppError::from(format!("{error}; raw={raw:02x?}"))
+                        .with_cleanup(cleanup_errors.clone())
+                })?;
             (
                 target,
                 raw,
@@ -996,9 +1004,14 @@ fn decode_verification_version(
                 Component::Main => MainVersion::parse(&raw)
                     .map(|version| version.to_string())
                     .map_err(|error| error.to_string()),
-                Component::Bluetooth => bluetooth_info(&raw)
-                    .map(|version| version.to_string())
-                    .map_err(|error| error.to_string()),
+                Component::Bluetooth => {
+                    let expected_signature = spec
+                        .and_then(|spec| spec.bt_signature)
+                        .unwrap_or(BT_SIGNATURE);
+                    BluetoothVersion::parse_with_signature(&raw, &expected_signature)
+                        .map(|version| version.to_string())
+                        .map_err(|error| error.to_string())
+                }
             };
             (version, Some(raw))
         }

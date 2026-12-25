@@ -46,6 +46,7 @@ fn archived_main_package(version: &str) -> gulikit_core::package::PackageInfo {
             payload_sha256: info.payload_sha256.clone(),
             source_url,
             parser: ArchiveParserKind::MainBinV1,
+            bt_signature: None,
         })
         .unwrap(),
     );

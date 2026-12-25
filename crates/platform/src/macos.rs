@@ -791,8 +791,17 @@ enum BluetoothWriteGate {
 impl BluetoothWriteGate {
     fn observe_f1(&mut self, raw: &[u8]) -> Result<(), String> {
         self.begin_f1();
-        gulikit_core::version::bluetooth_info(raw)
-            .map_err(|error| format!("{error}; raw={raw:02x?}"))?;
+        let known_signatures = [
+            gulikit_core::version::BT_SIGNATURE,
+            gulikit_core::version::BT_SIGNATURE_NS37,
+            gulikit_core::version::BT_SIGNATURE_NS09T,
+        ];
+        if !known_signatures.iter().any(|signature| {
+            gulikit_core::version::BluetoothVersion::parse_with_signature(raw, signature).is_ok()
+        }) {
+            gulikit_core::version::bluetooth_info(raw)
+                .map_err(|error| format!("{error}; raw={raw:02x?}"))?;
+        }
         *self = Self::FreshInfo;
         Ok(())
     }

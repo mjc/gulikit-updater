@@ -683,6 +683,7 @@ fn synthetic_main_package() -> gulikit_core::package::VerifiedPackage {
             payload_sha256: hex::encode(Sha256::digest(&payload)),
             source_url: "https://www.gulikit.com/newsinfo/887152.html".into(),
             parser: gulikit_core::package::ArchiveParserKind::MainBinV1,
+            bt_signature: None,
         },
     )
     .unwrap();
@@ -740,6 +741,7 @@ fn synthetic_bt_package() -> gulikit_core::package::VerifiedPackage {
             payload_sha256: hex::encode(Sha256::digest(&payload)),
             source_url: "https://www.gulikit.com/newsinfo/915900.html".into(),
             parser: gulikit_core::package::ArchiveParserKind::BluetoothPeV1,
+            bt_signature: None,
         },
     )
     .unwrap();

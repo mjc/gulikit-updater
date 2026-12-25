@@ -6,6 +6,16 @@ pub const BT_SIGNATURE: [u8; 16] = [
     0xa1, 0xca, 0x51, 0xda, 0x72, 0x4c, 0xb6, 0x10, 0x36, 0x58, 0xc0, 0x5d, 0x7d, 0x4e, 0x15, 0x96,
 ];
 
+/// Hardware identity signature embedded in `GuliKit_KK3_NS37_BT_V3.23.exe` (`NS37`).
+pub const BT_SIGNATURE_NS37: [u8; 16] = [
+    0xa1, 0xca, 0x51, 0xda, 0x72, 0x4c, 0xb6, 0x10, 0x36, 0x58, 0xc0, 0x5d, 0x7d, 0x4e, 0x20, 0x23,
+];
+
+/// Hardware identity signature embedded in `KK2T_NS09T_BT_V6.06.exe` (`NS09T`).
+pub const BT_SIGNATURE_NS09T: [u8; 16] = [
+    0xa1, 0xca, 0x51, 0xda, 0x72, 0x4c, 0xb6, 0x10, 0x36, 0x58, 0xc0, 0x5d, 0x7d, 0x4e, 0x22, 0x65,
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VersionDecision {
@@ -161,6 +171,31 @@ impl fmt::Display for MainVersion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct BluetoothVersion(u16);
 impl BluetoothVersion {
+    /// Parse a fresh 20-byte `F1` response using the default KK3/KK2/Elves 2 Pro signature.
+    ///
+    /// # Errors
+    ///
+    /// Rejects any response that is not exactly 20 bytes or lacks [`BT_SIGNATURE`].
+    pub fn parse(bytes: &[u8]) -> Result<Self, UnknownVersion> {
+        Self::parse_with_signature(bytes, &BT_SIGNATURE)
+    }
+
+    /// Parse a fresh 20-byte `F1` response against an explicit 16-byte hardware signature.
+    ///
+    /// # Errors
+    ///
+    /// Rejects any response that is not exactly 20 bytes or whose first 16 bytes do not match
+    /// `expected_signature`.
+    pub fn parse_with_signature(
+        bytes: &[u8],
+        expected_signature: &[u8; 16],
+    ) -> Result<Self, UnknownVersion> {
+        if bytes.len() != 20 || bytes[..16] != *expected_signature {
+            return Err(UnknownVersion);
+        }
+        Ok(Self(u16::from_le_bytes([bytes[16], bytes[17]])))
+    }
+
     #[must_use]
     pub fn decision(self) -> VersionDecision {
         self.decision_with_policy(VersionPolicy::UpgradeOnly)
@@ -185,8 +220,5 @@ impl fmt::Display for BluetoothVersion {
 /// Rejects any response that is not exactly 20 bytes or lacks the reviewed
 /// Bluetooth identity signature; missing response bytes are never inferred.
 pub fn bluetooth_info(bytes: &[u8]) -> Result<BluetoothVersion, UnknownVersion> {
-    if bytes.len() != 20 || bytes[..16] != BT_SIGNATURE {
-        return Err(UnknownVersion);
-    }
-    Ok(BluetoothVersion(u16::from_le_bytes([bytes[16], bytes[17]])))
+    BluetoothVersion::parse(bytes)
 }

@@ -937,6 +937,36 @@ fn component_specs_encode_verified_transport_readback_post_flash_and_calibration
     assert_eq!(checked_products.len(), 22);
 }
 
+#[test]
+fn component_specs_populate_expected_bt_signatures_for_vendor_scsi_bot_only() {
+    use gulikit_core::version::{BT_SIGNATURE, BT_SIGNATURE_NS09T, BT_SIGNATURE_NS37};
+    let catalog = DeviceCatalog::shared();
+    let mut scsi_bot_count = 0;
+    for entry in catalog.entries() {
+        for spec in entry.components {
+            if spec.transport == UpdateTransport::VendorScsiBot {
+                scsi_bot_count += 1;
+                let expected = match entry.id {
+                    "ns37" => BT_SIGNATURE_NS37,
+                    "ns09t" => BT_SIGNATURE_NS09T,
+                    "ns39" | "ns38" | "ns59" | "kingkong-2" | "kingkong-2-pro" | "zen-pro" => {
+                        BT_SIGNATURE
+                    }
+                    other => panic!("unexpected VendorScsiBot product {other}"),
+                };
+                assert_eq!(spec.bt_signature, Some(expected), "{}", entry.id);
+            } else {
+                assert_eq!(
+                    spec.bt_signature, None,
+                    "{} {} must not set bt_signature",
+                    entry.id, spec.component
+                );
+            }
+        }
+    }
+    assert_eq!(scsi_bot_count, 8);
+}
+
 const VALID_ARCHIVE_FILENAMES: &[(&str, ComponentKind, &str)] = &[
     ("ns39", ComponentKind::Main, "NS39_KK3_MAX_V5.9.bin"),
     ("ns39", ComponentKind::Main, "GuliKit_NS39_V3.1.bin"),

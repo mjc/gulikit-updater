@@ -21,6 +21,7 @@ fn selection() -> ArchiveSelection {
         payload_sha256: release.payload_sha256().into(),
         source_url: release.source_url.into(),
         parser: ArchiveParserKind::MainBinV1,
+        bt_signature: None,
     })
     .unwrap()
 }

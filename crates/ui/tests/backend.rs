@@ -14,6 +14,135 @@ use std::{
     time::Duration,
 };
 
+fn mix_kk_elves_chain(u_words: &[u32]) -> Vec<u8> {
+    const T_ROWS: [u32; 32] = [
+        0x73d0_5000,
+        0x8df7_5000,
+        0x0b65_5000,
+        0xf7d0_5000,
+        0x7800_0000,
+        0x8c83_5000,
+        0x9cd3_5000,
+        0x1be5_5000,
+        0x4627_0000,
+        0x0a44_5000,
+        0x6523_5000,
+        0x56a7_0000,
+        0x9f80_5000,
+        0x0410_0000,
+        0x2c10_0000,
+        0x9d23_5000,
+        0x54d5_0000,
+        0x3e77_0000,
+        0x2221_5000,
+        0xacd5_0000,
+        0xe127_5000,
+        0x1b65_5000,
+        0x6036_5000,
+        0xa644_5000,
+        0x3ab6_0000,
+        0x9b55_5000,
+        0x29a0_0000,
+        0xbed3_0000,
+        0x36a1_5000,
+        0x1d23_5000,
+        0x4f94_5000,
+        0x55a4_0000,
+    ];
+    let mut out = Vec::with_capacity(u_words.len() * 4);
+    let mut prev = 0_u32;
+    for (i, &u) in u_words.iter().enumerate() {
+        let mixed = if i == 0 {
+            u
+        } else {
+            let mut t = 0_u32;
+            for (j, &row) in T_ROWS.iter().enumerate() {
+                if (prev & row).count_ones() & 1 != 0 {
+                    t |= 1 << j;
+                }
+            }
+            u ^ t
+        };
+        out.extend_from_slice(&mixed.to_le_bytes());
+        prev = mixed;
+    }
+    out
+}
+
+fn synthetic_payload_for(product_id: &str, component: Component) -> Vec<u8> {
+    match product_id {
+        "ns35" => {
+            let mut buf = vec![0_u8; gulikit_core::ns35::FULL_IMAGE_SIZE];
+            let start =
+                gulikit_core::ns35::APP_SLICE_OFFSET + gulikit_core::ns35::TRAILER_CRC_START;
+            let end = gulikit_core::ns35::APP_SLICE_OFFSET + gulikit_core::ns35::TRAILER_CRC_END;
+            let crc = gulikit_core::ns35::crc32_jamcrc(&buf[start..end]);
+            buf[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+            buf
+        }
+        "ns36" => {
+            let mut buf = vec![0xff_u8; 0x2_0000];
+            buf[..24].copy_from_slice(b"GULIKIT_NS36_UPDATE_BIN\0");
+            buf[0x20..0x24].copy_from_slice(&0x1_0000_u32.to_le_bytes());
+            buf[0x24..0x28].copy_from_slice(&0x0_2000_u32.to_le_bytes());
+            buf[0x1000..0x1004].copy_from_slice(&0x2000_0000_u32.to_le_bytes());
+            buf[0x1004..0x1008].copy_from_slice(&0x0000_0231_u32.to_le_bytes());
+            buf[0x1040..0x1044].copy_from_slice(&0x0001_0a81_u32.to_le_bytes());
+            buf[0x1_c000..0x1_c004].copy_from_slice(&0x7600_006f_u32.to_le_bytes());
+            buf
+        }
+        "pc05" => {
+            let mut buf = vec![0_u8; 40 * 1024];
+            buf[0..4].copy_from_slice(&0x2000_0000_u32.to_le_bytes());
+            buf[4..8].copy_from_slice(&0x0000_0231_u32.to_le_bytes());
+            buf[0x40..0x44].copy_from_slice(&0x0001_0a81_u32.to_le_bytes());
+            buf[0x100..0x100 + 12].copy_from_slice(b"GuliKit PC05");
+            buf
+        }
+        "kk3-hyperlink-adapter" => {
+            let mut buf = vec![0_u8; 40 * 1024];
+            buf[0..4].copy_from_slice(&0x2000_ee88_u32.to_le_bytes());
+            buf[4..8].copy_from_slice(&0x0000_0225_u32.to_le_bytes());
+            buf[0x40..0x44].copy_from_slice(&0x0001_0a69_u32.to_le_bytes());
+            buf[0x100..0x100 + 18].copy_from_slice(b"GuliKit USB Dongle");
+            buf
+        }
+        "ns38" | "ns09t" | "ns59" if component == Component::Main => {
+            let mut u = vec![0_u32; (48 * 1024) / 4];
+            u[0] = 0xeb01_abfc;
+            u[1] = 0xe5e7_7015;
+            mix_kk_elves_chain(&u)
+        }
+        "kingkong-2"
+        | "kingkong-2-pro"
+        | "zen-pro"
+        | "kingkong-original"
+        | "kingkong-pro-original"
+        | "ns18"
+        | "ns19"
+            if component == Component::Main =>
+        {
+            let mut u = vec![0_u32; (28 * 1024) / 4];
+            u[0] = 0x9d8c_7bda;
+            u[1] = 0xc82d_cc2d;
+            u[4] = 0xffff_fdff;
+            for k in [5, 6, 7, 8, 9, 10, 13] {
+                u[k] = 0x40f5_e239;
+            }
+            mix_kk_elves_chain(&u)
+        }
+        "ns58" if component == Component::Main => {
+            let mut u = vec![0_u32; (48 * 1024) / 4];
+            u[0] = 0xad78_ea06;
+            u[1] = 0x3374_c4a5;
+            u[4] = 0xc463_065f;
+            mix_kk_elves_chain(&u)
+        }
+        "ns68" | "ns69" | "es" | "es-pro" | "es-max" => vec![0x5a_u8; 32 * 1024],
+        _ => b"untested-firmware-payload".to_vec(),
+    }
+}
+
 #[test]
 fn native_cancellation_and_simulator_requests_never_enter_device_access() {
     let mut device = NativeDevice::default();
@@ -140,13 +269,14 @@ fn native_backend_accepts_untested_products_and_local_packages() {
             );
         }
 
+        let payload = synthetic_payload_for(product.id, component);
         let bin_name = if component == Component::Bluetooth {
             format!("{}_BT_V2.0.bin", product.model_code.unwrap_or(product.id))
         } else {
             format!("{}_V2.0.bin", product.model_code.unwrap_or(product.id))
         };
         let bin_path = directory.path().join(&bin_name);
-        std::fs::write(&bin_path, b"untested-firmware-payload").unwrap();
+        std::fs::write(&bin_path, &payload).unwrap();
         let Event::Package { path, info } =
             inspect_selected_package_for_product(&bin_path, product, component).unwrap()
         else {
@@ -157,7 +287,7 @@ fn native_backend_accepts_untested_products_and_local_packages() {
         assert_eq!(info.source_url, "local://untested");
         assert_eq!(info.version, "2.0");
         assert_eq!(info.component, component);
-        assert_eq!(info.payload_size, b"untested-firmware-payload".len());
+        assert_eq!(info.payload_size, payload.len());
 
         // An uncancelled Update with a missing file must fail with a package error
         // (or unavailable on non-macOS hosts for ns35), NOT the former

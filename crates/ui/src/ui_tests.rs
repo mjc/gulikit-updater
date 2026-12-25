@@ -731,6 +731,7 @@ pub(super) fn archived_package_info(
                     Component::Main => ArchiveParserKind::MainBinV1,
                     Component::Bluetooth => ArchiveParserKind::BluetoothPeV1,
                 },
+                bt_signature: None,
             })
             .unwrap(),
         ),

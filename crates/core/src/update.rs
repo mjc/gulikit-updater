@@ -2,7 +2,7 @@
 
 use crate::{
     package::{Component, VerifiedPackage},
-    version::{VersionDecision, VersionPolicy, bluetooth_info},
+    version::{BT_SIGNATURE, BluetoothVersion, VersionDecision, VersionPolicy},
 };
 use serde::{Deserialize, Serialize};
 
@@ -312,7 +312,16 @@ pub fn update_bluetooth_with_progress(
         }
         return record;
     };
-    run_bluetooth_transaction(port, package.payload(), target, policy, cancelled, progress)
+    let expected_signature = package.bluetooth_signature().unwrap_or(BT_SIGNATURE);
+    run_bluetooth_transaction(
+        port,
+        package.payload(),
+        target,
+        &expected_signature,
+        policy,
+        cancelled,
+        progress,
+    )
 }
 
 #[cfg(test)]
@@ -332,12 +341,21 @@ fn bluetooth_release(
     policy: VersionPolicy,
     cancelled: impl FnMut() -> bool,
 ) -> TransferRecord {
-    run_bluetooth_transaction(port, payload, target, policy, cancelled, |_| {})
+    run_bluetooth_transaction(
+        port,
+        payload,
+        target,
+        &BT_SIGNATURE,
+        policy,
+        cancelled,
+        |_| {},
+    )
 }
 fn run_bluetooth_transaction(
     port: &mut impl BluetoothPort,
     payload: &[u8],
     target: u16,
+    expected_signature: &[u8; 16],
     policy: VersionPolicy,
     mut cancelled: impl FnMut() -> bool,
     mut progress: impl FnMut(Progress),
@@ -354,7 +372,8 @@ fn run_bluetooth_transaction(
         port.check_session()?;
         let response = record_bluetooth_command(port, &mut record, 0xf1, &[])
             .map_err(|error| error.message)?;
-        let version = bluetooth_info(&response).map_err(|e| e.to_string())?;
+        let version = BluetoothVersion::parse_with_signature(&response, expected_signature)
+            .map_err(|e| e.to_string())?;
         record.prewrite_version = Some(version.to_string());
         match version.decision_for(target, policy) {
             VersionDecision::AlreadyCurrent => {
@@ -1120,6 +1139,7 @@ mod tests {
             &mut port,
             &vec![0; 345_088],
             507,
+            &BT_SIGNATURE,
             VersionPolicy::UpgradeOnly,
             || false,
             |p| progress.push(p),
@@ -1964,9 +1984,9 @@ mod tests {
     #[test]
     fn untested_mass_storage_allows_missing_version_and_non_numeric_target_while_kk3_stays_strict()
     {
-        let payload = b"untested-tt-bt-firmware";
+        let payload = vec![0x5a; 16_384];
         let pkg = VerifiedPackage::inspect_untested_local(
-            payload,
+            &payload,
             "NS69_NS68_BT_V05.bin",
             "ns68",
             Some("NS68"),
@@ -2025,5 +2045,39 @@ mod tests {
         );
         assert_eq!(strict.outcome, Outcome::Refused);
         assert_eq!(strict.bytes_submitted, 0);
+    }
+
+    #[test]
+    fn bluetooth_transaction_refuses_cross_family_f1_signature() {
+        use crate::version::{BT_SIGNATURE_NS09T, BT_SIGNATURE_NS37};
+        let mut port = Fake {
+            version: 322,
+            ..Fake::default()
+        };
+        let record = run_bluetooth_transaction(
+            &mut port,
+            &vec![0; 512],
+            323,
+            &BT_SIGNATURE_NS37,
+            VersionPolicy::UpgradeOnly,
+            || false,
+            |_| {},
+        );
+        assert_eq!(record.outcome, Outcome::Refused);
+        assert_eq!(record.bytes_submitted, 0);
+        assert_eq!(port.calls, [0xf1]);
+        assert!(port.cleanup);
+
+        let record_ns09t = run_bluetooth_transaction(
+            &mut port,
+            &vec![0; 512],
+            606,
+            &BT_SIGNATURE_NS09T,
+            VersionPolicy::UpgradeOnly,
+            || false,
+            |_| {},
+        );
+        assert_eq!(record_ns09t.outcome, Outcome::Refused);
+        assert_eq!(record_ns09t.bytes_submitted, 0);
     }
 }

@@ -108,6 +108,47 @@ fn explicit_downgrade_changes_only_direction_and_never_reinstalls_equal_versions
 }
 
 #[test]
+fn bluetooth_parse_with_signature_separates_all_three_hardware_families() {
+    use gulikit_core::version::{
+        BT_SIGNATURE, BT_SIGNATURE_NS09T, BT_SIGNATURE_NS37, BluetoothVersion,
+    };
+    let make_reply = |sig: &[u8; 16], ver: u16| {
+        let mut raw = [0_u8; 20];
+        raw[..16].copy_from_slice(sig);
+        raw[16..18].copy_from_slice(&ver.to_le_bytes());
+        raw
+    };
+    let default_323 = make_reply(&BT_SIGNATURE, 323);
+    let ns37_323 = make_reply(&BT_SIGNATURE_NS37, 323);
+    let ns09t_606 = make_reply(&BT_SIGNATURE_NS09T, 606);
+
+    assert_eq!(
+        BluetoothVersion::parse(&default_323).unwrap().to_string(),
+        "3.23"
+    );
+    assert!(BluetoothVersion::parse(&ns37_323).is_err());
+    assert!(BluetoothVersion::parse(&ns09t_606).is_err());
+
+    assert_eq!(
+        BluetoothVersion::parse_with_signature(&ns37_323, &BT_SIGNATURE_NS37)
+            .unwrap()
+            .to_string(),
+        "3.23"
+    );
+    assert!(BluetoothVersion::parse_with_signature(&default_323, &BT_SIGNATURE_NS37).is_err());
+    assert!(BluetoothVersion::parse_with_signature(&ns09t_606, &BT_SIGNATURE_NS37).is_err());
+
+    assert_eq!(
+        BluetoothVersion::parse_with_signature(&ns09t_606, &BT_SIGNATURE_NS09T)
+            .unwrap()
+            .to_string(),
+        "6.06"
+    );
+    assert!(BluetoothVersion::parse_with_signature(&default_323, &BT_SIGNATURE_NS09T).is_err());
+    assert!(BluetoothVersion::parse_with_signature(&ns37_323, &BT_SIGNATURE_NS09T).is_err());
+}
+
+#[test]
 fn selected_reviewed_release_controls_direction_for_all_supported_versions() {
     use gulikit_core::package::{Component, catalog};
     use gulikit_core::version::{VersionDecision, VersionPolicy};
