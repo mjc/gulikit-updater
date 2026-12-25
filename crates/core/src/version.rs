@@ -6,12 +6,13 @@ pub const BT_SIGNATURE: [u8; 16] = [
     0xa1, 0xca, 0x51, 0xda, 0x72, 0x4c, 0xb6, 0x10, 0x36, 0x58, 0xc0, 0x5d, 0x7d, 0x4e, 0x15, 0x96,
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VersionDecision {
     Eligible,
     AlreadyCurrent,
     NewerThanSupported,
+    Unknown,
 }
 
 /// Explicit version-direction permission; it never authorizes an unverified device or package.

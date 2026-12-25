@@ -1604,35 +1604,100 @@ fn every_product_gets_the_updater_and_only_untested_models_are_flagged() {
 }
 
 #[test]
-fn every_native_refusal_is_shown_in_the_workspace() {
-    use gulikit_ui::{
-        backend::{Device, NativeDevice},
-        live::Event,
-    };
+fn untested_products_enable_update_with_unknown_installed_or_local_version() {
+    use gulikit_core::{identity::DeviceCatalog, version::VersionDecision};
+    use gulikit_ui::live::Event;
+
     let app = LiveHarness::new();
-    for product in catalog().iter().filter(|product| product.id != "ns39") {
-        app.ui.invoke_select_product(product.id.into());
-        layout(&app.ui);
-        for action in ["Inspect device", "Local ZIP…"] {
-            click(&app.ui, action);
-            let error = NativeDevice::default()
-                .run(
-                    app.work.try_recv().unwrap(),
-                    &std::sync::atomic::AtomicBool::new(false),
-                    &mut |_| panic!("a refused product cannot publish events"),
-                )
-                .unwrap_err();
-            assert!(error.contains("No file or device was opened."), "{error}");
-            app.send(Event::Error(error.clone()));
-            let state = app.ui.get_state();
-            assert_eq!(state.page, Page::Connect);
-            assert!(state.warning);
-            assert_eq!(state.notice, error);
-            above_actions(&app.ui, &error, product.id);
-            above_actions(&app.ui, "Local ZIP…", product.id);
-            assert!(!app.ui.get_state().can_update);
+    let cases = [
+        ("ns38", Component::Main, "local", Some(Component::Main)),
+        ("ns68", Component::Bluetooth, "05", Some(Component::Main)),
+        ("pc05", Component::Main, "2.0", None),
+        ("ns35", Component::Main, "00.00.7E.10", None),
+    ];
+    for (id, component, target_version, usb_mode) in cases {
+        let usb_id = usb_mode.map(gulikit_platform::discovery::UsbIdentity::for_update_mode);
+        let main_vol = true;
+        app.ui.invoke_select_product(id.into());
+        if component == Component::Bluetooth {
+            app.ui.invoke_select_component(true);
         }
+        layout(&app.ui);
+        click(&app.ui, "Inspect device");
+        assert!(matches!(
+            app.work.try_recv().unwrap(),
+            gulikit_ui::live::Work::Inspect {
+                product,
+                component: actual_component,
+                ..
+            } if product.id == id && actual_component == component
+        ));
+        let mut inspection = live_fixtures::inspection();
+        inspection.component = component;
+        inspection.installed_version = "unknown".into();
+        inspection.decision = VersionDecision::Unknown;
+        inspection.raw_version_bytes = Vec::new();
+        inspection.target.usb = usb_id;
+        inspection.target.main_volume_candidate = main_vol;
+        inspection.target.bluetooth_transport_candidate = false;
+        inspection.target.conflicting_model = false;
+        app.send(Event::Inspected(inspection));
+        assert_eq!(app.ui.get_state().page, Page::Ready, "{id}");
+        assert_eq!(app.ui.get_state().installed, "unknown", "{id}");
+        element(&app.ui, "Untested — at your own risk");
+
+        click(&app.ui, "Local ZIP…");
+        assert!(matches!(
+            app.work.try_recv().unwrap(),
+            gulikit_ui::live::Work::ChoosePackage {
+                product,
+                component: actual_component,
+            } if product.id == id && actual_component == component
+        ));
+        let mut info = live_fixtures::package();
+        info.product_id = Some(id.into());
+        info.component = component;
+        info.version = target_version.into();
+        info.source_url = "local://untested".into();
+        app.send(Event::Package {
+            path: "untested-local.bin".into(),
+            info,
+        });
+        assert_eq!(
+            app.ui.get_state().can_update,
+            cfg!(target_os = "macos"),
+            "{id}"
+        );
+        assert_eq!(
+            app.ui.get_primary_enabled(),
+            cfg!(target_os = "macos"),
+            "{id}"
+        );
+        assert_eq!(app.ui.get_state().target, target_version, "{id}");
+        assert!(
+            DeviceCatalog::shared().get(id).is_some(),
+            "catalog lookup for {id}"
+        );
     }
+
+    // KK3 Max stays strict: unknown installed version must never enable Update.
+    app.ui.invoke_select_product("ns39".into());
+    layout(&app.ui);
+    click(&app.ui, "Inspect device");
+    let _ = app.work.try_recv().unwrap();
+    let mut strict = live_fixtures::inspection();
+    strict.installed_version = "unknown".into();
+    strict.decision = VersionDecision::Unknown;
+    strict.raw_version_bytes = Vec::new();
+    app.send(Event::Inspected(strict));
+    click(&app.ui, "Local ZIP…");
+    let _ = app.work.try_recv().unwrap();
+    app.send(Event::Package {
+        path: "official.zip".into(),
+        info: live_fixtures::package(),
+    });
+    assert!(!app.ui.get_state().can_update);
+    assert!(!app.ui.get_primary_enabled());
 }
 
 #[test]

@@ -92,22 +92,25 @@ fn native_update_rejects_bad_packages_before_dialogs_or_device_access() {
     assert!(inspect_selected_package(&path, Component::Main).is_err());
 }
 
-/// The KK3 Pro shares both update-mode USB IDs and a firmware ZIP with the KK3 Max,
-/// so the product check must run before any dialog, file or device access.
+/// All 21 non-KK3 Max products are now accepted by the native backend (marked untested)
+/// and support local `.bin`/`.zip` package inspection without the former `NS39`-only refusal.
 #[test]
-fn native_backend_refuses_other_products_before_dialogs_files_or_devices() {
-    let others = gulikit_core::identity::DeviceCatalog::shared()
+fn native_backend_accepts_untested_products_and_local_packages() {
+    use gulikit_ui::backend::inspect_selected_package_for_product;
+    let directory = tempfile::tempdir().unwrap();
+    let others: Vec<_> = gulikit_core::identity::DeviceCatalog::shared()
         .entries()
         .iter()
-        .filter(|product| product.id != kk3_max().id);
-    let mut refused = 0;
+        .filter(|product| product.id != kk3_max().id)
+        .collect();
+    assert_eq!(others.len(), 21);
     for product in others {
-        let component = Component::Main;
+        let component = gulikit_ui::products::first_component(product);
         for work in [
             Work::Inspect {
                 product,
                 component,
-                confirmed: true,
+                confirmed: false,
             },
             Work::ChoosePackage { product, component },
             Work::Update {
@@ -123,20 +126,74 @@ fn native_backend_refuses_other_products_before_dialogs_files_or_devices() {
                 confirmed: true,
             },
         ] {
-            let error = NativeDevice::default()
-                .run(work, &AtomicBool::new(false), &mut |_| {
-                    panic!("a refused product cannot publish events")
-                })
-                .unwrap_err();
             assert!(
-                error.contains("No file or device was opened."),
-                "{}: {error}",
+                matches!(
+                    NativeDevice::default()
+                        .run(work, &AtomicBool::new(true), &mut |_| panic!(
+                            "cancelled work cannot publish events"
+                        ))
+                        .unwrap(),
+                    Event::Cancelled
+                ),
+                "{}",
                 product.id
             );
         }
-        refused += 1;
+
+        let bin_name = format!("{}_V2.0.bin", product.model_code.unwrap_or(product.id));
+        let bin_path = directory.path().join(&bin_name);
+        std::fs::write(&bin_path, b"untested-firmware-payload").unwrap();
+        let Event::Package { path, info } =
+            inspect_selected_package_for_product(&bin_path, product, component).unwrap()
+        else {
+            panic!("expected package event for {}", product.id);
+        };
+        assert_eq!(path, bin_path);
+        assert_eq!(info.product_id.as_deref(), Some(product.id));
+        assert_eq!(info.source_url, "local://untested");
+        assert_eq!(info.version, "2.0");
+        assert_eq!(info.component, component);
+        assert_eq!(info.payload_size, b"untested-firmware-payload".len());
+
+        // An uncancelled Update with a missing file must fail with a package error,
+        // NOT the former NS39-only product refusal.
+        let error = NativeDevice::default()
+            .run(
+                Work::Update {
+                    product,
+                    expected_package: info,
+                    policy: gulikit_core::version::VersionPolicy::UpgradeOnly,
+                    path: directory.path().join("missing.bin"),
+                    component,
+                    attachment: Attachment {
+                        ancestor: 42,
+                        generation: 7,
+                    },
+                    confirmed: true,
+                },
+                &AtomicBool::new(false),
+                &mut |_| panic!("missing package cannot publish progress"),
+            )
+            .unwrap_err();
+        assert!(
+            !error.contains("No file or device was opened."),
+            "{}: {error}",
+            product.id
+        );
     }
-    assert_eq!(refused, 21);
+
+    // KK3 Max keeps strict reviewed archive validation (raw local .bin refused).
+    let raw_bin = directory.path().join("NS39_KK3_MAX_V5.9.bin");
+    std::fs::write(&raw_bin, b"not-a-reviewed-zip").unwrap();
+    assert!(inspect_selected_package_for_product(&raw_bin, kk3_max(), Component::Main).is_err());
+
+    // Opaque Windows .exe updaters remain rejected for untested products.
+    let exe_path = directory.path().join("NS38_Updater.exe");
+    std::fs::write(&exe_path, b"MZ-opaque-exe").unwrap();
+    let ns38 = gulikit_core::identity::DeviceCatalog::shared()
+        .get("ns38")
+        .unwrap();
+    assert!(inspect_selected_package_for_product(&exe_path, ns38, Component::Main).is_err());
 }
 
 struct ScriptedDevice(Arc<AtomicUsize>);

@@ -158,8 +158,34 @@ impl Drop for Worker {
 /// Returns an error if the path cannot be read within the package size limit or
 /// the archive does not match a reviewed KK3 Max release for the requested component.
 pub fn inspect_selected_package(path: &Path, component: Component) -> Result<Event, String> {
-    let package = gulikit_platform::inspect_package(path, Model::Kk3Max, component)
-        .map_err(|e| e.to_string())?;
+    inspect_selected_package_for_product(path, products::kk3_max(), component)
+}
+
+/// Inspect a selected local firmware package for any catalog product.
+///
+/// For KK3 Max (`ns39`), enforces the reviewed catalog checks unchanged.
+/// For all other products, inspects `.zip` or raw `.bin` files via
+/// [`gulikit_platform::inspect_untested_local_package`].
+///
+/// # Errors
+/// Returns an error if the file cannot be read within the package size limit or
+/// fails validation for the selected product and component.
+pub fn inspect_selected_package_for_product(
+    path: &Path,
+    product: Product,
+    component: Component,
+) -> Result<Event, String> {
+    let package = if product == products::kk3_max() {
+        gulikit_platform::inspect_package(path, Model::Kk3Max, component)
+    } else {
+        gulikit_platform::inspect_untested_local_package(
+            path,
+            product.id,
+            product.model_code,
+            component,
+        )
+    }
+    .map_err(|e| e.to_string())?;
     Ok(Event::Package {
         path: path.to_owned(),
         info: package.info().clone(),
@@ -219,6 +245,12 @@ fn auto_record_path(initial_directory: Option<&Path>, kind: &str) -> Result<Path
     Err("Could not allocate a unique host operation record path.".into())
 }
 
+fn is_mass_storage_override(product: Product, component: Component) -> bool {
+    component == Component::Bluetooth
+        && products::component_spec(product, component)
+            .is_some_and(|spec| spec.expected_volume_label.is_some())
+}
+
 fn run_native(
     work: Work,
     cancelled: &AtomicBool,
@@ -230,21 +262,21 @@ fn run_native(
         return Ok(Event::Cancelled);
     }
     match work {
-        Work::ChoosePackage { product, component } => {
-            require_native_product(product)?;
-            choose_package(component, cancelled)
-        }
+        Work::ChoosePackage { product, component } => choose_package(product, component, cancelled),
         Work::OpenAttempt => open_attempt(record_directory),
         Work::Inspect {
             product,
             component,
             confirmed: _,
         } => {
-            require_native_product(product)?;
+            let allow_missing_version_file = product != products::kk3_max();
+            let mass_storage_override = is_mass_storage_override(product, component);
             match perform(
                 Request::Probe {
                     component,
-                    confirm_ns39: false,
+                    confirm_ns39: allow_missing_version_file,
+                    allow_missing_version_file,
+                    mass_storage_override,
                 },
                 cancelled,
                 emit,
@@ -262,7 +294,6 @@ fn run_native(
             expected_package,
             policy,
         } => {
-            require_native_product(product)?;
             if !NATIVE_UPDATE_SUPPORTED {
                 return Err(NATIVE_UPDATE_UNAVAILABLE.into());
             }
@@ -271,6 +302,7 @@ fn run_native(
             }
             update_selected(
                 SelectedUpdate {
+                    product,
                     path,
                     expected: expected_package,
                     attachment,
@@ -304,22 +336,8 @@ fn run_native(
     }
 }
 
-/// Refuse products the native updater has no package parser or protocol for.
-///
-/// This must run before any dialog or device access. Other models share the KK3 Max
-/// update-mode USB IDs and even its firmware ZIP, so without this check a KK3 Pro
-/// request would resolve to KK3 Max firmware.
-fn require_native_product(product: Product) -> Result<(), String> {
-    if product == products::kk3_max() {
-        return Ok(());
-    }
-    Err(format!(
-        "The native updater cannot read or flash the {}. It only has the KK3 Max protocol and package format. No file or device was opened.",
-        products::short_name(product)
-    ))
-}
-
 struct SelectedUpdate {
+    product: Product,
     path: PathBuf,
     expected: PackageInfo,
     attachment: updater::Attachment,
@@ -331,15 +349,21 @@ fn prepare_selected_update(selection: &SelectedUpdate) -> Result<VerifiedPackage
     if !selection.confirmed {
         return Err("Inspect the controller before updating.".into());
     }
-    let package = match selection.expected.archive_selection.as_ref() {
-        Some(archive_selection) => {
-            gulikit_platform::inspect_archive_package(&selection.path, archive_selection)
-        }
-        None => gulikit_platform::inspect_package(
+    let package = if let Some(archive_selection) = selection.expected.archive_selection.as_ref() {
+        gulikit_platform::inspect_archive_package(&selection.path, archive_selection)
+    } else if selection.product == products::kk3_max() {
+        gulikit_platform::inspect_package(
             &selection.path,
             Model::Kk3Max,
             selection.expected.component,
-        ),
+        )
+    } else {
+        gulikit_platform::inspect_untested_local_package(
+            &selection.path,
+            selection.product.id,
+            selection.product.model_code,
+            selection.expected.component,
+        )
     }
     .map_err(|error| error.to_string())?;
     if package.info() != &selection.expected {
@@ -365,14 +389,20 @@ fn update_selected(
     if cancelled.load(Ordering::Acquire) {
         return Ok(Event::Cancelled);
     }
+    let allow_missing_version_file = selection.product != products::kk3_max();
+    let mass_storage_override =
+        is_mass_storage_override(selection.product, selection.expected.component);
     let reply = perform(
         Request::Update {
             archive: selection.path,
             package,
-            confirm_ns39: false,
+            confirm_ns39: allow_missing_version_file,
             record: record.clone(),
             expected_attachment: Some(selection.attachment),
             policy: selection.policy,
+            allow_missing_version_file,
+            mass_storage_override,
+            product_model_code: selection.product.model_code.map(str::to_owned),
         },
         cancelled,
         emit,
@@ -390,10 +420,14 @@ fn update_selected(
     }
 }
 
-fn choose_package(component: Component, cancelled: &AtomicBool) -> Result<Event, String> {
+fn choose_package(
+    product: Product,
+    component: Component,
+    cancelled: &AtomicBool,
+) -> Result<Event, String> {
     let Some(path) = rfd::FileDialog::new()
-        .set_title("Choose original firmware ZIP")
-        .add_filter("Firmware ZIP", &["zip"])
+        .set_title("Choose firmware package (.zip or .bin)")
+        .add_filter("Firmware package", &["zip", "bin"])
         .pick_file()
     else {
         return Ok(Event::Cancelled);
@@ -401,7 +435,7 @@ fn choose_package(component: Component, cancelled: &AtomicBool) -> Result<Event,
     if cancelled.load(Ordering::Acquire) {
         return Ok(Event::Cancelled);
     }
-    inspect_selected_package(&path, component)
+    inspect_selected_package_for_product(&path, product, component)
 }
 
 fn open_attempt(record_directory: Option<&Path>) -> Result<Event, String> {
@@ -468,6 +502,7 @@ mod tests {
             .find(|release| release.component == Component::Main)
             .unwrap();
         SelectedUpdate {
+            product: products::kk3_max(),
             path: "missing.zip".into(),
             expected: PackageInfo {
                 model: Model::Kk3Max,
@@ -560,10 +595,15 @@ mod tests {
                         expected_attachment,
                         confirm_ns39,
                         policy,
+                        allow_missing_version_file,
+                        mass_storage_override,
+                        ..
                     } = request
                     else {
                         panic!("update request");
                     };
+                    assert!(!allow_missing_version_file);
+                    assert!(!mass_storage_override);
                     assert_eq!(actual_archive, archive);
                     assert_eq!(package.info(), &expected);
                     assert_eq!(actual_record, record);

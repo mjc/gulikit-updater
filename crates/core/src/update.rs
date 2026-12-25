@@ -366,6 +366,9 @@ fn run_bluetooth_transaction(
                 return Ok(());
             }
             VersionDecision::Eligible => {}
+            VersionDecision::Unknown => {
+                return Err(crate::version::UnknownVersion.to_string());
+            }
         }
         if payload.is_empty() || !payload.len().is_multiple_of(512) {
             return Err("Bluetooth payload must contain complete 512-byte blocks".into());
@@ -536,6 +539,16 @@ pub trait MainPort {
     ///
     /// Reports file access, bounded-read or attachment validation failures.
     fn read_version(&mut self) -> Result<Vec<u8>, String>;
+    /// Read the controller version file while distinguishing a clean absence from other errors.
+    ///
+    /// Returns `Ok(None)` when the mounted volume root is intact and `GULI.TXT` does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Reports corrupt/unsafe version files, read failures or attachment validation failures.
+    fn read_optional_version(&mut self) -> Result<Option<Vec<u8>>, String> {
+        self.read_version().map(Some)
+    }
     /// Revalidate ownership and the mounted destination's physical attachment.
     ///
     /// # Errors
@@ -625,6 +638,36 @@ pub fn update_main_with_progress(
             member: &package.info().member,
         },
         policy,
+        false,
+        cancelled,
+        progress,
+    )
+}
+
+/// Run a mass-storage update for an untested catalog product (Main, adapter, dock, or
+/// mass-storage Bluetooth such as TT Pro/Max `GuliKit BT`).
+///
+/// Missing `GULI.TXT` and non-KK3 version strings (e.g. `"local"`, `"05"`, `"00.00.7E.10"`)
+/// are tolerated instead of refusing the write; when both installed and target versions
+/// parse numerically, `policy` is still enforced. Corrupt or unreadable version files
+/// remain fatal errors.
+pub fn update_main_untested_with_progress(
+    port: &mut impl MainPort,
+    package: &VerifiedPackage,
+    policy: VersionPolicy,
+    cancelled: impl FnMut() -> bool,
+    progress: impl FnMut(Progress),
+) -> TransferRecord {
+    run_main_transaction(
+        port,
+        package.payload(),
+        MainTarget {
+            version: &package.info().version,
+            payload_size: package.info().payload_size,
+            member: &package.info().member,
+        },
+        policy,
+        true,
         cancelled,
         progress,
     )
@@ -646,6 +689,7 @@ fn main_transfer(
             member: "NS39_KK3_MAX_V5.9.bin",
         },
         policy,
+        false,
         cancelled,
         |_| {},
     )
@@ -658,11 +702,79 @@ struct MainTarget<'a> {
     member: &'a str,
 }
 
+fn check_main_prewrite_version(
+    port: &mut impl MainPort,
+    target_version: &str,
+    policy: VersionPolicy,
+    allow_untested: bool,
+    record: &mut TransferRecord,
+) -> Result<bool, String> {
+    if allow_untested {
+        match port.read_optional_version()? {
+            None => {
+                record.prewrite_version = Some("unknown".into());
+            }
+            Some(raw) => match crate::version::MainVersion::parse(&raw) {
+                Ok(version) => {
+                    let installed = version.to_string();
+                    record.prewrite_version = Some(installed.clone());
+                    if let Ok(decision) = crate::version::release_decision(
+                        Component::Main,
+                        &installed,
+                        target_version,
+                        policy,
+                    ) {
+                        match decision {
+                            VersionDecision::AlreadyCurrent => {
+                                record.outcome = Outcome::AlreadyCurrent;
+                                return Ok(false);
+                            }
+                            VersionDecision::NewerThanSupported => {
+                                record.outcome = Outcome::NewerThanSupported;
+                                return Ok(false);
+                            }
+                            VersionDecision::Eligible | VersionDecision::Unknown => {}
+                        }
+                    }
+                }
+                Err(_) if raw.is_ascii() && !raw.contains(&0) => {
+                    record.prewrite_version = Some("unknown".into());
+                }
+                Err(error) => return Err(error.to_string()),
+            },
+        }
+        return Ok(true);
+    }
+    let raw = port.read_version()?;
+    let version = crate::version::MainVersion::parse(&raw).map_err(|e| e.to_string())?;
+    record.prewrite_version = Some(version.to_string());
+    match crate::version::release_decision(
+        Component::Main,
+        &version.to_string(),
+        target_version,
+        policy,
+    )
+    .map_err(|error| error.to_string())?
+    {
+        VersionDecision::AlreadyCurrent => {
+            record.outcome = Outcome::AlreadyCurrent;
+            Ok(false)
+        }
+        VersionDecision::NewerThanSupported => {
+            record.outcome = Outcome::NewerThanSupported;
+            Ok(false)
+        }
+        VersionDecision::Eligible => Ok(true),
+        VersionDecision::Unknown => Err(crate::version::UnknownVersion.to_string()),
+    }
+}
+
 fn run_main_transaction(
     port: &mut impl MainPort,
     payload: &[u8],
     target: MainTarget<'_>,
     policy: VersionPolicy,
+    allow_untested: bool,
     mut cancelled: impl FnMut() -> bool,
     mut progress: impl FnMut(Progress),
 ) -> TransferRecord {
@@ -676,26 +788,9 @@ fn run_main_transaction(
             return Ok(());
         }
         port.check_session()?;
-        let raw = port.read_version()?;
-        let version = crate::version::MainVersion::parse(&raw).map_err(|e| e.to_string())?;
-        record.prewrite_version = Some(version.to_string());
-        match crate::version::release_decision(
-            Component::Main,
-            &version.to_string(),
-            target.version,
-            policy,
-        )
-        .map_err(|error| error.to_string())?
+        if !check_main_prewrite_version(port, target.version, policy, allow_untested, &mut record)?
         {
-            VersionDecision::AlreadyCurrent => {
-                record.outcome = Outcome::AlreadyCurrent;
-                return Ok(());
-            }
-            VersionDecision::NewerThanSupported => {
-                record.outcome = Outcome::NewerThanSupported;
-                return Ok(());
-            }
-            VersionDecision::Eligible => {}
+            return Ok(());
         }
         if payload.len() != target.payload_size {
             return Err("Incorrect Main payload size".into());
@@ -939,6 +1034,7 @@ mod tests {
                 member: "NS39_KK3_MAX_V3.1.bin",
             },
             VersionPolicy::AllowDowngrade,
+            false,
             || false,
             |_| {},
         );
@@ -966,6 +1062,7 @@ mod tests {
                 member: "NS39_KK3_MAX_V3.1.bin",
             },
             VersionPolicy::AllowDowngrade,
+            false,
             || false,
             |_| {},
         );
@@ -988,6 +1085,7 @@ mod tests {
                 member: "NS39_KK3_MAX_V5.9.bin",
             },
             VersionPolicy::UpgradeOnly,
+            false,
             || false,
             |p| progress.push(p),
         );
@@ -1814,5 +1912,118 @@ mod tests {
             assert_eq!(bt.bytes, [] as [u8; 0]);
             assert_eq!(result.bytes_submitted, 0);
         }
+    }
+
+    struct OptionalVersionPort {
+        inner: MainFake,
+        optional: Result<Option<Vec<u8>>, String>,
+    }
+    impl MainPort for OptionalVersionPort {
+        fn prepare_write(&mut self) -> Result<(), String> {
+            self.inner.prepare_write()
+        }
+        fn read_version(&mut self) -> Result<Vec<u8>, String> {
+            match &self.optional {
+                Ok(Some(bytes)) => Ok(bytes.clone()),
+                Ok(None) => Err("No such file or directory".into()),
+                Err(error) => Err(error.clone()),
+            }
+        }
+        fn read_optional_version(&mut self) -> Result<Option<Vec<u8>>, String> {
+            self.optional.clone()
+        }
+        fn check_session(&mut self) -> Result<(), String> {
+            self.inner.check_session()
+        }
+        fn create_destination(&mut self, member: &str) -> Result<(), DestinationCreationError> {
+            self.inner.create_destination(member)
+        }
+        fn write(&mut self, bytes: &[u8]) -> Result<usize, SubmissionError> {
+            self.inner.write(bytes)
+        }
+        fn flush(&mut self) -> Result<(), String> {
+            self.inner.flush()
+        }
+        fn close(&mut self) -> Result<(), String> {
+            self.inner.close()
+        }
+        fn volume_flush(&mut self) -> Result<(), String> {
+            self.inner.volume_flush()
+        }
+        fn wait_for_completion(
+            &mut self,
+            cancelled: &mut dyn FnMut() -> bool,
+        ) -> Result<bool, String> {
+            self.inner.wait_for_completion(cancelled)
+        }
+        fn finish(&mut self) -> Result<(), String> {
+            self.inner.finish()
+        }
+    }
+
+    #[test]
+    fn untested_mass_storage_allows_missing_version_and_non_numeric_target_while_kk3_stays_strict()
+    {
+        let payload = b"untested-tt-bt-firmware";
+        let pkg = VerifiedPackage::inspect_untested_local(
+            payload,
+            "NS69_NS68_BT_V05.bin",
+            "ns68",
+            Some("NS68"),
+            Component::Bluetooth,
+        )
+        .unwrap();
+
+        // Missing GULI.TXT + mass-storage Bluetooth + non-X.Y version ("05") succeeds in untested mode.
+        let mut missing_port = OptionalVersionPort {
+            inner: main_port(),
+            optional: Ok(None),
+        };
+        let record = update_main_untested_with_progress(
+            &mut missing_port,
+            &pkg,
+            VersionPolicy::UpgradeOnly,
+            || false,
+            |_| {},
+        );
+        assert_eq!(
+            record.outcome,
+            Outcome::TransferCompletedAwaitingVerification
+        );
+        assert_eq!(record.prewrite_version.as_deref(), Some("unknown"));
+        assert_eq!(
+            missing_port.inner.destination_name.as_deref(),
+            Some("NS69_NS68_BT_V05.bin")
+        );
+        assert_eq!(missing_port.inner.written, payload);
+
+        // Corrupt GULI.TXT still fails honestly even in untested mode.
+        let mut corrupt_port = OptionalVersionPort {
+            inner: main_port(),
+            optional: Err("GULI.TXT must be a regular file".into()),
+        };
+        let corrupt = update_main_untested_with_progress(
+            &mut corrupt_port,
+            &pkg,
+            VersionPolicy::UpgradeOnly,
+            || false,
+            |_| {},
+        );
+        assert_eq!(corrupt.outcome, Outcome::Refused);
+        assert_eq!(corrupt.bytes_submitted, 0);
+
+        // Strict KK3 Max path still refuses missing GULI.TXT.
+        let mut strict_port = OptionalVersionPort {
+            inner: main_port(),
+            optional: Ok(None),
+        };
+        let strict = main_transfer(
+            &mut strict_port,
+            &vec![0; 51_500],
+            VersionPolicy::UpgradeOnly,
+            || false,
+        );
+        assert_eq!(strict.outcome, Outcome::Refused);
+        assert_eq!(strict.bytes_submitted, 0);
     }
 }

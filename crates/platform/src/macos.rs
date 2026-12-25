@@ -348,6 +348,7 @@ impl Session {
         Ok(MainSession {
             session: self,
             volume,
+            untested: false,
         })
     }
     ///
@@ -487,11 +488,20 @@ fn bluetooth_media_capability(disks: &[Disk]) -> Result<(), String> {
 pub struct MainSession {
     session: Session,
     volume: Volume,
+    untested: bool,
 }
 impl MainSession {
     #[must_use]
     pub fn target(&self) -> &NativeCandidate {
         &self.session.target
+    }
+
+    /// Enable untested mass-storage firmware filename admission (any safe `.bin`
+    /// basename) while keeping KK3 Max strict by default.
+    #[must_use]
+    pub const fn with_untested(mut self, untested: bool) -> Self {
+        self.untested = untested;
+        self
     }
 
     /// Read `GULI.TXT` from the selected Main volume while distinguishing an
@@ -550,6 +560,13 @@ impl MainPort for MainSession {
         self.check_session()?;
         Ok(raw)
     }
+    fn read_optional_version(&mut self) -> Result<Option<Vec<u8>>, String> {
+        match self.read_version_classified() {
+            Ok(raw) => Ok(Some(raw)),
+            Err(GuliTxtReadError::MissingGuliTxt) => Ok(None),
+            Err(GuliTxtReadError::CorruptGuliTxt(error)) => Err(error),
+        }
+    }
     fn check_session(&mut self) -> Result<(), String> {
         self.session.check()?;
         self.volume.check_root()
@@ -560,7 +577,12 @@ impl MainPort for MainSession {
     ) -> Result<(), gulikit_core::update::DestinationCreationError> {
         self.prepare_write()?;
         self.check_session()?;
-        self.volume.create(member).map_err(Into::into)
+        let created = if self.untested {
+            self.volume.create_untested(member)
+        } else {
+            self.volume.create(member)
+        };
+        created.map_err(Into::into)
     }
     fn write(&mut self, bytes: &[u8]) -> Result<usize, gulikit_core::update::SubmissionError> {
         self.volume.write(bytes)

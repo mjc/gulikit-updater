@@ -59,6 +59,34 @@ pub(super) fn attempt_target(
     let version = prior["package"]["version"]
         .as_str()
         .ok_or("Missing package version")?;
+    if package["source_url"].as_str() == Some("local://untested") {
+        let valid_sha256 = |value: &Value| {
+            value.as_str().is_some_and(|hex| {
+                hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        };
+        let valid_product_id = package["product_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty());
+        let valid_member = package["member"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty());
+        let valid_payload_size = package["payload_size"]
+            .as_u64()
+            .is_some_and(|size| size > 0);
+        let valid_model = package["model"].as_str() == Some("kk3-max");
+        if valid_model
+            && valid_product_id
+            && valid_member
+            && valid_payload_size
+            && valid_sha256(&package["payload_sha256"])
+            && valid_sha256(&package["archive_sha256"])
+            && !version.is_empty()
+        {
+            return Ok((component, version.into()));
+        }
+        return Err("Invalid local untested package metadata in attempt record".into());
+    }
     let recognized = gulikit_core::package::catalog().iter().any(|release| {
         let model = match release.model {
             gulikit_core::package::Model::Kk3Max => "kk3-max",
@@ -449,6 +477,45 @@ mod tests {
         );
         // This production boundary returns before Session::open; the test never
         // creates a controller session or verification output record.
+    }
+
+    #[test]
+    fn attempt_target_accepts_valid_local_untested_packages_and_rejects_malformed_ones() {
+        let valid = serde_json::json!({
+            "package": {
+                "model": "kk3-max",
+                "product_id": "ns68",
+                "component": "bluetooth",
+                "version": "05",
+                "payload_size": 12345,
+                "payload_sha256": "a".repeat(64),
+                "archive_sha256": "b".repeat(64),
+                "source_url": "local://untested",
+                "member": "NS69_NS68_BT_V05.bin"
+            }
+        });
+        assert_eq!(
+            attempt_target(&valid).unwrap(),
+            (gulikit_core::package::Component::Bluetooth, "05".into())
+        );
+        for (field, value) in [
+            ("model", serde_json::json!("other")),
+            ("product_id", serde_json::json!("")),
+            ("product_id", Value::Null),
+            ("version", serde_json::json!("")),
+            ("payload_size", serde_json::json!(0)),
+            ("payload_size", serde_json::json!("12345")),
+            ("payload_sha256", serde_json::json!("not-hex")),
+            ("archive_sha256", serde_json::json!("c".repeat(63))),
+            ("member", serde_json::json!("")),
+        ] {
+            let mut invalid = valid.clone();
+            invalid["package"][field] = value;
+            assert!(
+                attempt_target(&invalid).is_err(),
+                "accepted malformed local untested field {field}"
+            );
+        }
     }
 
     #[test]

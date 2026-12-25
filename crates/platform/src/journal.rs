@@ -246,6 +246,10 @@ impl<P: MainPort> MainPort for Recorded<'_, P> {
         let result = self.inner.read_version();
         self.record_result("main_version", result, |bytes| json!(bytes))
     }
+    fn read_optional_version(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let result = self.inner.read_optional_version();
+        self.record_result("main_version", result, |bytes| json!(bytes))
+    }
     fn create_destination(&mut self, member: &str) -> Result<(), DestinationCreationError> {
         self.persist_event(
             "main_create_submitted",

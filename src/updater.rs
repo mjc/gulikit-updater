@@ -17,6 +17,8 @@ pub enum Request {
     Probe {
         component: Component,
         confirm_ns39: bool,
+        allow_missing_version_file: bool,
+        mass_storage_override: bool,
     },
     Update {
         archive: PathBuf,
@@ -25,6 +27,9 @@ pub enum Request {
         record: PathBuf,
         expected_attachment: Option<Attachment>,
         policy: VersionPolicy,
+        allow_missing_version_file: bool,
+        mass_storage_override: bool,
+        product_model_code: Option<String>,
     },
     Verify {
         attempt: PathBuf,
@@ -405,20 +410,28 @@ fn execute_frontend(
             record,
             expected_attachment,
             policy,
-        } if package.info().component == Component::Main => crate::supervision::update(
-            crate::supervision::MainUpdate {
-                archive,
-                record,
-                model: package.info().model,
-                policy,
-                confirm_ns39,
-                expected_attachment,
-                expected_package: Some(package.info().clone()),
-                receipt_owner,
-            },
-            cancelled,
-            progress,
-        ),
+            allow_missing_version_file,
+            mass_storage_override,
+            product_model_code,
+        } if package.info().component == Component::Main || mass_storage_override => {
+            crate::supervision::update(
+                crate::supervision::MainUpdate {
+                    archive,
+                    record,
+                    model: package.info().model,
+                    policy,
+                    confirm_ns39,
+                    expected_attachment,
+                    expected_package: Some(package.info().clone()),
+                    receipt_owner,
+                    allow_missing_version_file,
+                    mass_storage_override,
+                    product_model_code,
+                },
+                cancelled,
+                progress,
+            )
+        }
         request => execute_raw(request, cancelled, progress),
     }
 }
@@ -516,13 +529,17 @@ fn parse_attempt_result(
 
 fn decode_inspection(mut value: serde_json::Value, component: Component) -> Result<Reply, String> {
     let raw: Vec<u8> = field(&mut value, "raw_version_bytes")?;
-    let decision = match component {
-        Component::Main => gulikit_core::version::MainVersion::parse(&raw)
-            .map_err(|error| error.to_string())?
-            .decision(),
-        Component::Bluetooth => gulikit_core::version::bluetooth_info(&raw)
-            .map_err(|error| error.to_string())?
-            .decision(),
+    let decision = if value.get("decision").is_some_and(|v| !v.is_null()) {
+        field(&mut value, "decision")?
+    } else {
+        match component {
+            Component::Main => gulikit_core::version::MainVersion::parse(&raw)
+                .map_err(|error| error.to_string())?
+                .decision(),
+            Component::Bluetooth => gulikit_core::version::bluetooth_info(&raw)
+                .map_err(|error| error.to_string())?
+                .decision(),
+        }
     };
     Ok(Reply::Inspection(Inspection {
         component,
@@ -588,6 +605,8 @@ pub fn execute_raw(
             Request::Probe {
                 component: Component::Main,
                 confirm_ns39,
+                allow_missing_version_file: false,
+                mass_storage_override: false,
             } => {
                 if cancelled() {
                     return Err("Cancelled before device inspection".into());
@@ -645,7 +664,13 @@ pub fn execute_main_worker(
     progress: &mut dyn FnMut(Progress),
 ) -> Result<serde_json::Value, ApplicationError> {
     match &request {
-        Request::Update { package, .. } if package.info().component == Component::Main => native::execute(request, Some(lease), receipt_owner, cancelled, progress),
+        Request::Update {
+            package,
+            mass_storage_override,
+            ..
+        } if package.info().component == Component::Main || *mass_storage_override => {
+            native::execute(request, Some(lease), receipt_owner, cancelled, progress)
+        }
         _ => Err("Filesystem supervision is restricted to Main updates; never terminate a Bluetooth capture worker".into()),
     }
 }
@@ -1143,5 +1168,53 @@ mod tests {
             }
             other => panic!("unexpected reply: {other:?}"),
         }
+    }
+
+    #[test]
+    fn decode_inspection_supports_unknown_version_only_when_decision_is_explicit() {
+        let target = NativeCandidate {
+            ancestor: 11,
+            generation: 21,
+            main_volume_candidate: true,
+            bluetooth_transport_candidate: false,
+            observed_profile: true,
+            conflicting_model: false,
+            usb: None,
+            storage_identities: Vec::new(),
+            disks: Vec::new(),
+            mount: Some(PathBuf::from("/Volumes/GuliKitPC05")),
+        };
+        let unknown = serde_json::json!({
+            "component": "bluetooth",
+            "installed_version": "unknown",
+            "decision": "unknown",
+            "raw_version_bytes": [],
+            "qualified_bot_lun": null,
+            "cleanup_errors": [],
+            "target": target,
+            "identity_provenance": IDENTITY_PROVENANCE
+        });
+        match ReplyContext::Inspection(Component::Bluetooth)
+            .decode(unknown)
+            .unwrap()
+        {
+            Reply::Inspection(inspection) => {
+                assert_eq!(inspection.component, Component::Bluetooth);
+                assert_eq!(inspection.installed_version, "unknown");
+                assert_eq!(
+                    inspection.decision,
+                    gulikit_core::version::VersionDecision::Unknown
+                );
+                assert_eq!(inspection.raw_version_bytes, [] as [u8; 0]);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let strict_missing = main_probe_response(&target, &[], "unknown");
+        assert!(
+            ReplyContext::Inspection(Component::Main)
+                .decode(strict_missing)
+                .is_err()
+        );
     }
 }

@@ -33,6 +33,9 @@ pub struct MainUpdate {
     pub expected_attachment: Option<Attachment>,
     pub expected_package: Option<PackageInfo>,
     pub receipt_owner: Option<gulikit_platform::journal::ReceiptOwner>,
+    pub allow_missing_version_file: bool,
+    pub mass_storage_override: bool,
+    pub product_model_code: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +48,12 @@ struct WorkerRequest {
     expected_attachment: Option<Attachment>,
     expected_package: Option<PackageInfo>,
     receipt_owner_uid: Option<u32>,
+    #[serde(default)]
+    allow_missing_version_file: bool,
+    #[serde(default)]
+    mass_storage_override: bool,
+    #[serde(default)]
+    product_model_code: Option<String>,
 }
 
 fn subprocess(argument: &str) -> Result<Command, ApplicationError> {
@@ -74,6 +83,9 @@ pub fn update(
         receipt_owner_uid: request
             .receipt_owner
             .map(gulikit_platform::journal::ReceiptOwner::uid),
+        allow_missing_version_file: request.allow_missing_version_file,
+        mass_storage_override: request.mass_storage_override,
+        product_model_code: request.product_model_code,
     };
     let response = gulikit_platform::main_worker::run_with_progress(
         subprocess("__main-guardian")?,
@@ -128,16 +140,37 @@ fn worker(channel: &mut Channel) -> Result<(), ApplicationError> {
         .model
         .parse()
         .map_err(|error: gulikit_core::package::SelectionError| error.to_string())?;
-    let package = match request
+    let package_component = request
+        .expected_package
+        .as_ref()
+        .map_or(Component::Main, |info| info.component);
+    let package = if let Some(selection) = request
         .expected_package
         .as_ref()
         .and_then(|info| info.archive_selection.as_ref())
     {
-        Some(selection) => gulikit_platform::inspect_archive_package(&archive, selection)?,
-        None => gulikit_platform::inspect_package(&archive, model, Component::Main)?,
+        gulikit_platform::inspect_archive_package(&archive, selection)?
+    } else if let Some(product_id) = request
+        .expected_package
+        .as_ref()
+        .and_then(|info| info.product_id.as_deref())
+    {
+        gulikit_platform::inspect_untested_local_package(
+            &archive,
+            product_id,
+            request.product_model_code.as_deref(),
+            package_component,
+        )?
+    } else {
+        gulikit_platform::inspect_package(&archive, model, Component::Main)?
     };
-    if package.info().model != model || package.info().component != Component::Main {
-        return Err("Main worker requires the selected model's Main firmware.".into());
+    let transport_component = if request.mass_storage_override {
+        Component::Main
+    } else {
+        package.info().component
+    };
+    if package.info().model != model || transport_component != Component::Main {
+        return Err("Main worker requires the selected model's mass-storage firmware.".into());
     }
     if request
         .expected_package
@@ -163,6 +196,9 @@ fn worker(channel: &mut Channel) -> Result<(), ApplicationError> {
         record,
         expected_attachment: request.expected_attachment,
         policy: request.policy,
+        allow_missing_version_file: request.allow_missing_version_file,
+        mass_storage_override: request.mass_storage_override,
+        product_model_code: request.product_model_code,
     };
     let value = updater::execute_main_worker(
         command,

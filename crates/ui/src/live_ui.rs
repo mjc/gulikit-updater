@@ -403,7 +403,7 @@ impl Driver {
                         )
                     } else {
                         format!(
-                            "{name} {} downloaded and its hashes match. The native updater has no {name} package parser. Saved at {}",
+                            "{name} {} downloaded and its hashes match, but this release uses an opaque Windows updater executable with no automatic parser. Saved at {} — supply a .bin or .zip firmware package instead.",
                             record.version(),
                             path.display(),
                             name = products::short_name(product),

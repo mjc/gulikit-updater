@@ -164,17 +164,7 @@ fn render_previews() {
     choose_product(&app.ui, "pc05");
     capture(&app.ui, "f3-hyperlink-2-connect-untested");
     choose_product(&app.ui, "ns35");
-    click(&app.ui, "Inspect device");
-    app.send(Event::Error(
-        gulikit_ui::backend::Device::run(
-            &mut gulikit_ui::backend::NativeDevice::default(),
-            app.work.try_recv().unwrap(),
-            &std::sync::atomic::AtomicBool::new(false),
-            &mut |_| {},
-        )
-        .unwrap_err(),
-    ));
-    capture(&app.ui, "f4-dock-backend-refusal");
+    capture(&app.ui, "f4-dock-connect-untested");
 
     // Connected-device identification.
     app.scan(usb_sample(UsbSample::TwoDevices));

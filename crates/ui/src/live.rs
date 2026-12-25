@@ -631,6 +631,46 @@ impl LiveApp {
         self.can_override_policy() && self.is_reinstall()
     }
 
+    fn transport_component(&self) -> Component {
+        if products::component_spec(self.product, self.component)
+            .is_some_and(|spec| spec.expected_volume_label.is_some())
+        {
+            Component::Main
+        } else {
+            self.component
+        }
+    }
+
+    fn is_target_recognized(&self, target: &gulikit_platform::discovery::NativeCandidate) -> bool {
+        let transport = self.transport_component();
+        if products::is_hardware_verified(self.product) {
+            target.has_known_usb_ids(transport)
+        } else {
+            target.has_known_usb_ids(transport)
+                || (transport == Component::Main
+                    && target.main_volume_candidate
+                    && !target.conflicting_model)
+        }
+    }
+
+    fn is_untested_uncomparable(&self) -> bool {
+        if products::is_hardware_verified(self.product) {
+            return false;
+        }
+        let Phase::Connected {
+            device,
+            package: Some(_),
+            policy,
+            ..
+        } = &self.phase
+        else {
+            return false;
+        };
+        device.inspection.decision == VersionDecision::Unknown
+            || device.inspection.installed_version == "unknown"
+            || self.selected_decision(*policy).is_none()
+    }
+
     #[must_use]
     pub fn can_update(&self) -> bool {
         let Phase::Connected {
@@ -642,11 +682,13 @@ impl LiveApp {
         else {
             return false;
         };
+        let decision_ok = self.selected_decision(*policy) == Some(VersionDecision::Eligible)
+            || self.is_untested_uncomparable();
         self.pending.is_none()
             && device.inspection.cleanup_errors.is_empty()
             && package.info.model == Model::Kk3Max
             && package.info.component == self.component
-            && self.selected_decision(*policy) == Some(VersionDecision::Eligible)
+            && decision_ok
     }
 
     pub fn start(&mut self) -> Option<Work> {
@@ -1004,7 +1046,7 @@ impl LiveApp {
 
     fn inspected(&mut self, inspection: Inspection) {
         self.pending = None;
-        if !inspection.target.has_known_usb_ids(inspection.component) {
+        if !self.is_target_recognized(&inspection.target) {
             let package = self.take_package();
             let message = "Unrecognized controller USB IDs.".to_owned();
             self.log.push(message.clone());
@@ -1226,7 +1268,22 @@ impl LiveApp {
         let Phase::AwaitingRestart { receipt, .. } = &self.phase else {
             return false;
         };
-        result.target.has_known_usb_ids(receipt.identity.component)
+        let transport = if products::component_spec(self.product, receipt.identity.component)
+            .is_some_and(|spec| spec.expected_volume_label.is_some())
+        {
+            Component::Main
+        } else {
+            receipt.identity.component
+        };
+        let target_ok = if products::is_hardware_verified(self.product) {
+            result.target.has_known_usb_ids(receipt.identity.component)
+        } else {
+            result.target.has_known_usb_ids(transport)
+                || (transport == Component::Main
+                    && result.target.main_volume_candidate
+                    && !result.target.conflicting_model)
+        };
+        target_ok
             && result.source_attempt == receipt.path
             && result.transfer.outcome == Outcome::InstalledVerified
             && result.transfer.error.is_none()
@@ -1307,8 +1364,14 @@ impl LiveApp {
         ) {
             return;
         }
-        // Operation records are written, and validated on load, for the KK3 Max only.
-        self.product = products::kk3_max();
+        self.product = prior.record["package"]["product_id"]
+            .as_str()
+            .and_then(|id| {
+                gulikit_core::identity::DeviceCatalog::shared()
+                    .get(id)
+                    .or_else(|| crate::archive::product_by_archive_slug(id))
+            })
+            .unwrap_or_else(products::kk3_max);
         self.component = prior.component;
         let unfinalized = prior
             .record
@@ -1444,7 +1507,9 @@ impl LiveApp {
                     )
                 } else if self.is_reinstall() {
                     ("This version is already installed.", false)
-                } else if self.selected_decision(*policy) != Some(VersionDecision::Eligible) {
+                } else if !self.is_untested_uncomparable()
+                    && self.selected_decision(*policy) != Some(VersionDecision::Eligible)
+                {
                     (
                         "Installed version cannot be updated with this package.",
                         true,

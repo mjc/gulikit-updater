@@ -512,6 +512,13 @@ fn product_slug(product: Product) -> &'static str {
     }
 }
 
+pub(crate) fn product_by_archive_slug(slug: &str) -> Option<Product> {
+    gulikit_core::identity::DeviceCatalog::shared()
+        .entries()
+        .iter()
+        .find(|product| product_slug(product) == slug)
+}
+
 fn release_label(record: &ReleaseRecord) -> String {
     format!("{} · {}", record.version(), record.filename())
 }

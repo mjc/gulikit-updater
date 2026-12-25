@@ -18,6 +18,8 @@ fn request(command: Command, package: Option<VerifiedPackage>) -> Result<Request
         } => Ok(Request::Probe {
             component,
             confirm_ns39,
+            allow_missing_version_file: false,
+            mass_storage_override: false,
         }),
         Command::Update {
             path,
@@ -39,6 +41,9 @@ fn request(command: Command, package: Option<VerifiedPackage>) -> Result<Request
             } else {
                 VersionPolicy::UpgradeOnly
             },
+            allow_missing_version_file: false,
+            mass_storage_override: false,
+            product_model_code: None,
         }),
         Command::Verify {
             attempt,

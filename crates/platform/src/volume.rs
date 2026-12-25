@@ -113,10 +113,32 @@ impl Volume {
         if !safe_main_member(member) {
             return Err("Selected firmware member is not a safe KK3 Main BIN basename".into());
         }
+        self.create_checked_basename(member)
+    }
+    /// Create a firmware `.bin` destination for an untested catalog product.
+    ///
+    /// Extracts the basename from a relative ZIP member path and rejects path
+    /// traversal, hidden files, control characters, and non-`.bin` extensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the root changed, the member name is unsafe, a
+    /// destination is already open, or exclusive destination creation fails.
+    pub fn create_untested(&mut self, member: &str) -> Result<(), String> {
+        self.check_root()?;
+        if self.destination.is_some() {
+            return Err("A destination is already open".into());
+        }
+        let Some(basename) = safe_untested_bin_basename(member) else {
+            return Err("Selected firmware member is not a safe .bin filename".into());
+        };
+        self.create_checked_basename(basename)
+    }
+    fn create_checked_basename(&mut self, basename: &str) -> Result<(), String> {
         self.destination = Some(File::from(
             openat(
                 self.root()?,
-                member,
+                basename,
                 OFlag::O_WRONLY
                     | OFlag::O_CREAT
                     | OFlag::O_EXCL
@@ -189,6 +211,35 @@ fn safe_main_member(member: &str) -> bool {
         && major.bytes().all(|byte| byte.is_ascii_digit())
         && minor.bytes().all(|byte| byte.is_ascii_digit())
         && member.len() <= 128
+}
+
+fn safe_untested_bin_basename(member: &str) -> Option<&str> {
+    if member.starts_with(['/', '\\']) || member.contains('\\') {
+        return None;
+    }
+    if member
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    let base = member.rsplit('/').next()?;
+    if base.is_empty()
+        || base.len() > 128
+        || base.starts_with('.')
+        || base.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+    {
+        return None;
+    }
+    if base.len() > 4
+        && Path::new(base)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+    {
+        Some(base)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -266,5 +317,43 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn create_untested_accepts_safe_bin_basenames_and_rejects_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        for (input, expected_file) in [
+            ("NS38_KK3_PRO_V5.8.bin", "NS38_KK3_PRO_V5.8.bin"),
+            ("NS69_NS68_BT_V05.bin", "NS69_NS68_BT_V05.bin"),
+            ("nested/PC05_V2.0.BIN", "PC05_V2.0.BIN"),
+        ] {
+            let mut volume = Volume::open(root.path()).unwrap();
+            volume.create_untested(input).unwrap();
+            volume.write(b"ok").unwrap();
+            volume.flush().unwrap();
+            volume.close().unwrap();
+            assert_eq!(
+                std::fs::read(root.path().join(expected_file)).unwrap(),
+                b"ok"
+            );
+        }
+        for unsafe_name in [
+            "../escape.bin",
+            "/tmp/abs.bin",
+            "a/../b.bin",
+            "./hidden.bin",
+            ".dotfile.bin",
+            "dir\\file.bin",
+            "GULI.TXT",
+            "updater.exe",
+            ".bin",
+            "",
+        ] {
+            let mut volume = Volume::open(root.path()).unwrap();
+            assert!(
+                volume.create_untested(unsafe_name).is_err(),
+                "accepted unsafe untested name {unsafe_name:?}"
+            );
+        }
     }
 }
