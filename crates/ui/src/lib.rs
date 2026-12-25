@@ -6,6 +6,8 @@ pub mod archive_package;
 pub mod backend;
 pub mod demo;
 pub mod live;
+pub mod products;
+pub mod scan;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {

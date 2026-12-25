@@ -1,5 +1,8 @@
 //! One serialized worker for native dialogs, bounded package I/O and updater operations.
-use crate::live::{Event, Work};
+use crate::{
+    live::{Event, Work},
+    products::{self, Product},
+};
 use gulikit_core::package::{Component, Model, PackageInfo, VerifiedPackage};
 use gulikit_updater::updater::{self, ReceiptIdentity, Reply, Request};
 use std::{
@@ -227,23 +230,31 @@ fn run_native(
         return Ok(Event::Cancelled);
     }
     match work {
-        Work::ChoosePackage(component) => choose_package(component, cancelled),
+        Work::ChoosePackage { product, component } => {
+            require_native_product(product)?;
+            choose_package(component, cancelled)
+        }
         Work::OpenAttempt => open_attempt(record_directory),
         Work::Inspect {
+            product,
             component,
             confirmed: _,
-        } => match perform(
-            Request::Probe {
-                component,
-                confirm_ns39: false,
-            },
-            cancelled,
-            emit,
-        )? {
-            Reply::Inspection(inspection) => Ok(Event::Inspected(inspection)),
-            _ => Err("Unexpected inspection result".into()),
-        },
+        } => {
+            require_native_product(product)?;
+            match perform(
+                Request::Probe {
+                    component,
+                    confirm_ns39: false,
+                },
+                cancelled,
+                emit,
+            )? {
+                Reply::Inspection(inspection) => Ok(Event::Inspected(inspection)),
+                _ => Err("Unexpected inspection result".into()),
+            }
+        }
         Work::Update {
+            product,
             path,
             component,
             attachment,
@@ -251,6 +262,7 @@ fn run_native(
             expected_package,
             policy,
         } => {
+            require_native_product(product)?;
             if !NATIVE_UPDATE_SUPPORTED {
                 return Err(NATIVE_UPDATE_UNAVAILABLE.into());
             }
@@ -285,11 +297,26 @@ fn run_native(
             record_directory,
             perform,
         ),
-        Work::ConfigureDemo(_) | Work::ChooseSample { .. } => {
+        Work::ConfigureDemo { .. } | Work::ChooseSample { .. } => {
             Err("Simulated device operations are unavailable in native mode.".into())
         }
         Work::Shutdown => Ok(Event::Cancelled),
     }
+}
+
+/// Refuse products the native updater has no package parser or protocol for.
+///
+/// This must run before any dialog or device access. Other models share the KK3 Max
+/// update-mode USB IDs and even its firmware ZIP, so without this check a KK3 Pro
+/// request would resolve to KK3 Max firmware.
+fn require_native_product(product: Product) -> Result<(), String> {
+    if product == products::kk3_max() {
+        return Ok(());
+    }
+    Err(format!(
+        "The native updater cannot read or flash the {}. It only has the KK3 Max protocol and package format. No file or device was opened.",
+        products::short_name(product)
+    ))
 }
 
 struct SelectedUpdate {

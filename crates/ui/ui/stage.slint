@@ -1,0 +1,265 @@
+// The device being updated: its picture, state, firmware components and what USB reports.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ActionButton, Pressable } from "controls.slint";
+import { AttachedRow, Category, ComponentRow, Evidence, Page, ProductView, ViewState } from "model.slint";
+
+component Marker inherits Rectangle {
+    in property <float> at-x;
+    in property <float> at-y;
+    in property <length> size;
+    Rectangle {
+        width: root.size;
+        height: root.size;
+        x: root.width * root.at-x - root.size / 2;
+        y: root.height * root.at-y - root.size / 2;
+        border-radius: root.size / 2;
+        border-width: 3px;
+        border-color: #00a862;
+    }
+}
+
+/// KK3 Max front view, with the two update-mode buttons ringed while they matter.
+component ControllerDiagram inherits Rectangle {
+    in property <bool> bluetooth;
+    in property <bool> guide;
+    accessible-role: AccessibleRole.image;
+    accessible-label: !root.guide ? "KK3 Max" : root.bluetooth ? "KK3 Max with Settings and A ringed" : "KK3 Max with APG and A ringed";
+    Image { source: @image-url("assets/controller.svg"); width: 100%; height: 100%; image-fit: contain; }
+    if root.guide: Marker { width: 100%; height: 100%; at-x: root.bluetooth ? 0.5529 : 0.4471; at-y: 0.4837; size: 25px; }
+    if root.guide: Marker { width: 100%; height: 100%; at-x: 0.8059; at-y: 0.3699; size: 31px; }
+}
+
+component ComponentCard inherits Pressable {
+    in property <ComponentRow> item;
+    on-stage: true;
+    label: root.item.title + ", " + root.item.version;
+    accessible-checkable: true;
+    accessible-checked: root.item.selected;
+    height: 44px;
+    Rectangle {
+        border-radius: Theme.radius;
+        background: root.item.selected ? Theme.surface : root.hovered ? Theme.stage-raised : transparent;
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 8px;
+        Text { text: root.item.title; font-size: 14px; font-weight: 600; color: root.item.selected ? Theme.ink : Theme.stage-text; vertical-alignment: center; horizontal-stretch: 1; accessible-role: none; }
+        Text { text: root.item.version; font-size: Theme.body; color: root.item.selected ? Theme.muted : Theme.stage-soft; vertical-alignment: center; horizontal-stretch: 0; accessible-role: none; }
+    }
+}
+
+/// One device found on USB. Says how sure the match is, never more.
+component AttachedItem inherits Pressable {
+    in property <AttachedRow> item;
+    property <bool> known: root.item.evidence == Evidence.identified;
+    on-stage: true;
+    label: root.item.title + ", " + (root.known ? "identified"
+        : root.item.evidence == Evidence.shared ? "model not confirmed"
+        : root.item.evidence == Evidence.conflicting ? "conflicting evidence" : "unrecognized") + ", " + root.item.detail;
+    height: 44px;
+    Rectangle {
+        border-radius: Theme.radius;
+        background: root.hovered || root.item.selected ? Theme.stage-hover : Theme.stage-raised;
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text { text: root.item.title; font-size: Theme.body; font-weight: 600; color: Theme.stage-text; overflow: elide; accessible-role: none; }
+            Text { text: root.item.detail; font-size: Theme.small; color: Theme.stage-soft; overflow: elide; accessible-role: none; }
+        }
+        Text {
+            text: root.known ? "Open" : root.item.evidence == Evidence.shared ? "Which model?" : "Check";
+            font-size: Theme.small;
+            font-weight: 600;
+            color: root.known ? Theme.live : #ffd47a;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+            accessible-role: none;
+        }
+    }
+}
+
+export component Stage inherits Rectangle {
+    in property <ViewState> state;
+    in property <ProductView> product;
+    in property <bool> demo-mode;
+    in property <[AttachedRow]> attached;
+    in property <string> attached-message;
+    in property <bool> scanning;
+    in property <bool> can-scan;
+    callback change-device();
+    callback select-component(bool);
+    callback select-attached(string);
+    callback scan();
+
+    property <bool> held: root.state.page == Page.failed;
+    property <string> locked-message: root.held ? "Products are locked during the recovery hold."
+        : root.state.page == Page.writing || root.state.page == Page.restart ? "Finish this update before changing products." : "";
+    property <length> inner: root.width - 32px;
+    property <length> art: 272px;
+    property <int> rows: min(root.attached.length, 2);
+
+    width: 320px;
+    background: root.held ? Theme.stage-hold : Theme.stage;
+    animate background { duration: 200ms; }
+
+    Image {
+        x: (root.width - self.width) / 2;
+        y: 0px;
+        width: 340px;
+        height: 300px;
+        source: @image-url("assets/glow.svg");
+        colorize: root.held ? #ff6a78 : #3d9b72;
+    }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        HorizontalLayout {
+            vertical-stretch: 0;
+            if root.demo-mode: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: demo.preferred-width + 16px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: Theme.live;
+                    demo := Text { text: "DEMO"; font-size: 11px; font-weight: 600; color: Theme.surface; }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            ActionButton {
+                text: "Change device";
+                on-stage: true;
+                height: 30px;
+                enabled: root.state.can-switch-component;
+                clicked => { root.change-device(); }
+            }
+        }
+        VerticalLayout {
+            vertical-stretch: 1;
+            alignment: start;
+            spacing: 6px;
+            Rectangle {
+                height: root.art * 246 / 340;
+                if root.product.id == "ns39": ControllerDiagram {
+                    width: root.art;
+                    bluetooth: root.state.bluetooth;
+                    guide: root.state.page == Page.connect || root.state.page == Page.restart;
+                }
+                if root.product.id != "ns39": Image {
+                    width: root.art;
+                    height: 100%;
+                    image-fit: contain;
+                    source: root.product.category == Category.adapter ? @image-url("assets/adapter.svg")
+                        : root.product.category == Category.dock ? @image-url("assets/dock.svg") : @image-url("assets/controller-generic.svg");
+                }
+            }
+            Text {
+                text: root.product.name;
+                width: root.inner;
+                font-size: root.product.name.character-count > 16 ? 21px : 27px;
+                font-weight: 600;
+                letter-spacing: -0.5px;
+                color: Theme.stage-text;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                Text { text: root.product.code == "" ? root.product.category-name : root.product.code; font-size: 14px; color: Theme.stage-soft; vertical-alignment: center; }
+                Rectangle {
+                    width: support.preferred-width + 16px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: Theme.stage-sunken;
+                    support := Text {
+                        text: root.product.verified ? "Hardware verified" : "Untested";
+                        font-size: Theme.small;
+                        font-weight: 500;
+                        color: root.product.verified ? Theme.live : #ffd47a;
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 7px;
+                padding-top: 4px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: root.held ? #ff8d98 : root.state.page != Page.connect ? Theme.live : transparent;
+                        border-width: 1.5px;
+                        border-color: root.held ? #ff8d98 : root.state.page != Page.connect ? Theme.live : Theme.stage-soft;
+                    }
+                }
+                Text {
+                    text: root.state.status;
+                    font-size: Theme.body;
+                    color: Theme.stage-text;
+                    accessible-role: AccessibleRole.text;
+                    accessible-live-region: polite;
+                }
+            }
+        }
+        VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 4px;
+            for row in root.state.components: ComponentCard {
+                item: row;
+                enabled: root.state.can-switch-component;
+                clicked => { root.select-component(row.bluetooth); }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.stage-raised; }
+        if root.locked-message != "": Text {
+            text: root.locked-message;
+            width: root.inner;
+            font-size: Theme.small;
+            color: Theme.stage-soft;
+            wrap: word-wrap;
+        }
+        if root.locked-message == "": HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 8px;
+            Text {
+                text: root.attached.length > 0 ? "Found on USB" : root.attached-message;
+                font-size: Theme.small;
+                color: Theme.stage-soft;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                min-width: 0px;
+            }
+            ActionButton {
+                text: root.scanning ? "Scanning…" : "Scan USB";
+                on-stage: true;
+                height: 28px;
+                enabled: root.can-scan && !root.scanning;
+                clicked => { root.scan(); }
+            }
+        }
+        if root.locked-message == "" && root.attached.length > 0: ScrollView {
+            height: root.rows * 48px - 4px;
+            content-width: self.width;
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                alignment: start;
+                spacing: 4px;
+                for row in root.attached: AttachedItem {
+                    item: row;
+                    clicked => { root.select-attached(row.key); }
+                }
+            }
+        }
+    }
+}

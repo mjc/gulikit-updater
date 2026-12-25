@@ -83,4 +83,7 @@ fn initialize_desktop_backend() -> Result<(), slint::PlatformError> {
 mod changelog_ui;
 mod live_ui;
 #[cfg(test)]
+mod preview_tests;
+#[cfg(test)]
 mod ui_tests;
+mod workspace_ui;

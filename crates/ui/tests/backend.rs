@@ -3,6 +3,7 @@ use gulikit_ui::{
     backend::{Device, NativeDevice, Worker, inspect_selected_package},
     demo::{Profile, SamplePackage},
     live::{Event, Work},
+    products::kk3_max,
 };
 use gulikit_updater::updater::Attachment;
 use std::{
@@ -20,6 +21,7 @@ fn native_cancellation_and_simulator_requests_never_enter_device_access() {
         device
             .run(
                 Work::Inspect {
+                    product: kk3_max(),
                     component: Component::Main,
                     confirmed: true
                 },
@@ -30,8 +32,13 @@ fn native_cancellation_and_simulator_requests_never_enter_device_access() {
         Event::Cancelled
     ));
     for work in [
-        Work::ConfigureDemo(Profile::Normal),
+        Work::ConfigureDemo {
+            product: kk3_max(),
+            component: Component::Main,
+            profile: Profile::Normal,
+        },
         Work::ChooseSample {
+            product: kk3_max(),
             component: Component::Main,
             sample: SamplePackage::Matching,
         },
@@ -63,6 +70,7 @@ fn native_update_rejects_bad_packages_before_dialogs_or_device_access() {
     assert!(inspect_selected_package(&path, Component::Main).is_err());
     let mut device = NativeDevice::default();
     let work = Work::Update {
+        product: kk3_max(),
         expected_package: common::package(),
         policy: gulikit_core::version::VersionPolicy::UpgradeOnly,
         path: path.clone(),
@@ -84,6 +92,53 @@ fn native_update_rejects_bad_packages_before_dialogs_or_device_access() {
     assert!(inspect_selected_package(&path, Component::Main).is_err());
 }
 
+/// The KK3 Pro shares both update-mode USB IDs and a firmware ZIP with the KK3 Max,
+/// so the product check must run before any dialog, file or device access.
+#[test]
+fn native_backend_refuses_other_products_before_dialogs_files_or_devices() {
+    let others = gulikit_core::identity::DeviceCatalog::shared()
+        .entries()
+        .iter()
+        .filter(|product| product.id != kk3_max().id);
+    let mut refused = 0;
+    for product in others {
+        let component = Component::Main;
+        for work in [
+            Work::Inspect {
+                product,
+                component,
+                confirmed: true,
+            },
+            Work::ChoosePackage { product, component },
+            Work::Update {
+                product,
+                expected_package: common::package(),
+                policy: gulikit_core::version::VersionPolicy::UpgradeOnly,
+                path: "/nonexistent/firmware.zip".into(),
+                component,
+                attachment: Attachment {
+                    ancestor: 42,
+                    generation: 7,
+                },
+                confirmed: true,
+            },
+        ] {
+            let error = NativeDevice::default()
+                .run(work, &AtomicBool::new(false), &mut |_| {
+                    panic!("a refused product cannot publish events")
+                })
+                .unwrap_err();
+            assert!(
+                error.contains("No file or device was opened."),
+                "{}: {error}",
+                product.id
+            );
+        }
+        refused += 1;
+    }
+    assert_eq!(refused, 21);
+}
+
 struct ScriptedDevice(Arc<AtomicUsize>);
 impl Device for ScriptedDevice {
     fn run(
@@ -94,7 +149,13 @@ impl Device for ScriptedDevice {
     ) -> Result<Event, String> {
         let index = self.0.fetch_add(1, Ordering::AcqRel);
         assert!(index != 0, "simulated device worker panic");
-        assert!(matches!(work, Work::ChoosePackage(Component::Main)));
+        assert!(matches!(
+            work,
+            Work::ChoosePackage {
+                component: Component::Main,
+                ..
+            }
+        ));
         emit(Event::Error("progress event before result".into()));
         Err("second operation completed".into())
     }
@@ -106,13 +167,17 @@ fn one_worker_serializes_device_operations_and_reports_panics_before_next_result
     worker
         .requests
         .send(Work::Inspect {
+            product: kk3_max(),
             component: Component::Main,
             confirmed: true,
         })
         .unwrap();
     worker
         .requests
-        .send(Work::ChoosePackage(Component::Main))
+        .send(Work::ChoosePackage {
+            product: kk3_max(),
+            component: Component::Main,
+        })
         .unwrap();
     assert!(
         matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(), Event::WorkerFailed(e) if e.contains("worker failed"))
@@ -169,6 +234,7 @@ fn selected_vendor_archives_are_inspectable_and_changed_archives_are_rejected() 
         std::fs::write(&selected, bytes).unwrap();
         assert!(inspect_selected_package(&selected, component).is_err());
         let work = Work::Update {
+            product: kk3_max(),
             expected_package: info,
             policy: gulikit_core::version::VersionPolicy::UpgradeOnly,
             path: selected,

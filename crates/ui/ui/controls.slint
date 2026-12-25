@@ -1,0 +1,392 @@
+import { Theme } from "theme.slint";
+import { ProductRow, Step, StepIcon } from "model.slint";
+
+export component Body inherits Text {
+    font-size: Theme.body;
+    color: Theme.muted;
+    wrap: word-wrap;
+}
+
+export component Title inherits Text {
+    font-size: Theme.title;
+    font-weight: 600;
+    letter-spacing: -0.6px;
+    color: Theme.ink;
+    wrap: word-wrap;
+}
+
+export component Heading inherits Text {
+    font-size: 15px;
+    font-weight: 600;
+    color: Theme.ink;
+    wrap: word-wrap;
+}
+
+export component Card inherits Rectangle {
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.line;
+    border-radius: 12px;
+    vertical-stretch: 0;
+}
+
+/// Keyboard and pointer behaviour shared by every pressable control. The focus ring
+/// appears for keyboard focus only.
+export component Pressable inherits FocusScope {
+    in property <string> label;
+    in property <bool> on-stage: false;
+    out property <bool> hovered: touch.has-hover && root.enabled;
+    out property <bool> ring: root.has-focus && !root.pointer-focus;
+    property <bool> pointer-focus: false;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    focus-lost(reason) => { root.pointer-focus = false; }
+    key-pressed(event) => {
+        root.pointer-focus = false;
+        if event.text == Key.Return || event.text == " " {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.pointer-focus = true;
+            root.focus();
+            root.clicked();
+        }
+    }
+    @children
+    if root.ring: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-width: 2px;
+        border-radius: Theme.radius + 3px;
+        border-color: root.on-stage ? Theme.live : Theme.accent;
+    }
+}
+
+export component ActionButton inherits Pressable {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> quiet: false;
+    in property <bool> selected: false;
+    label: root.text;
+    height: root.primary ? 44px : root.quiet ? 28px : 34px;
+    min-width: caption.preferred-width + (root.primary ? 48px : root.quiet ? 16px : 28px);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    Rectangle {
+        border-radius: Theme.radius;
+        border-width: root.primary || root.quiet || root.on-stage ? 0px : 1px;
+        border-color: root.enabled ? Theme.outline : Theme.line;
+        background: root.on-stage ? (root.hovered ? Theme.stage-hover : Theme.stage-raised)
+            : root.primary ? (!root.enabled ? Theme.sunken : root.hovered ? Theme.accent-strong : Theme.accent)
+            : root.selected ? Theme.accent-soft
+            : root.hovered ? Theme.sunken : transparent;
+    }
+    caption := Text {
+        text: root.text;
+        font-size: root.primary ? 15px : root.quiet ? Theme.small : Theme.body;
+        font-weight: root.primary ? 600 : 500;
+        color: root.on-stage ? (root.enabled ? Theme.stage-text : Theme.stage-soft)
+            : !root.enabled ? Theme.muted
+            : root.primary ? Theme.surface
+            : root.selected ? Theme.accent-strong
+            : root.quiet ? Theme.muted : Theme.ink;
+        opacity: root.enabled ? 1 : 0.75;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+/// Segment of a single-choice control.
+export component Segment inherits Pressable {
+    in property <string> text;
+    in property <bool> selected;
+    label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    height: 32px;
+    min-width: caption.preferred-width + 22px;
+    horizontal-stretch: 0;
+    Rectangle {
+        border-radius: Theme.radius;
+        background: root.selected ? Theme.ink : root.hovered ? Theme.sunken : transparent;
+    }
+    caption := Text {
+        text: root.text;
+        font-size: Theme.body;
+        font-weight: 500;
+        color: root.selected ? Theme.surface : Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+export component TabButton inherits Pressable {
+    in property <string> text;
+    in property <bool> selected;
+    label: root.text;
+    accessible-role: tab;
+    accessible-item-selected: root.selected;
+    accessible-item-selectable: true;
+    height: 34px;
+    min-width: caption.preferred-width;
+    horizontal-stretch: 0;
+    caption := Text {
+        text: root.text;
+        font-size: Theme.body;
+        font-weight: root.selected ? 600 : 500;
+        color: root.selected || root.hovered ? Theme.ink : Theme.muted;
+        opacity: root.enabled ? 1 : 0.7;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    if root.selected: Rectangle { y: parent.height - 3px; height: 2px; border-radius: 1px; background: Theme.accent; }
+}
+
+export component CheckRow inherits Pressable {
+    in property <string> text;
+    in property <bool> checked;
+    label: root.text;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    height: 28px;
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 5px;
+                border-width: 1.5px;
+                border-color: Theme.caution;
+                background: root.checked ? Theme.caution : root.hovered ? Theme.surface : transparent;
+                if root.checked: Image { source: @image-url("assets/check.svg"); colorize: Theme.surface; width: 14px; height: 14px; }
+            }
+        }
+        Text { text: root.text; font-size: Theme.body; font-weight: 600; color: Theme.caution; vertical-alignment: center; accessible-role: none; }
+    }
+}
+
+export component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> label;
+    in property <string> placeholder;
+    in property <bool> search: false;
+    callback edited(string);
+    callback accepted();
+    public function clear() { input.text = ""; root.edited(""); }
+    height: 34px;
+    min-width: 60px;
+    background: Theme.surface;
+    border-radius: Theme.radius;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.outline;
+    if root.search: Image { x: 10px; width: 15px; height: 15px; source: @image-url("assets/search.svg"); colorize: Theme.muted; }
+    if input.text == "" && root.placeholder != "": Text {
+        x: input.x;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.muted;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    input := TextInput {
+        x: root.search ? 32px : 11px;
+        width: parent.width - self.x - 10px;
+        height: parent.height;
+        font-size: Theme.body;
+        color: Theme.ink;
+        vertical-alignment: center;
+        single-line: true;
+        accessible-label: root.label;
+        accessible-placeholder-text: root.placeholder;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: Theme.surface;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(); }
+        key-pressed(event) => {
+            if root.search && event.text == Key.Escape && self.text != "" {
+                root.clear();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export enum Tone { info, warning, hold }
+
+export component Notice inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <Tone> tone: info;
+    /// Explicit so wrapped text reserves its full height.
+    in property <length> available-width;
+    property <color> foreground: root.tone == Tone.warning ? Theme.caution : root.tone == Tone.hold ? Theme.hold : Theme.ink;
+    background: root.tone == Tone.warning ? Theme.caution-soft : root.tone == Tone.hold ? Theme.hold-soft : Theme.sunken;
+    border-radius: Theme.radius;
+    vertical-stretch: 0;
+    VerticalLayout {
+        padding: 10px;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 1px;
+        if root.title != "": Text {
+            text: root.title;
+            font-size: Theme.body;
+            font-weight: 600;
+            color: root.foreground;
+            width: root.available-width - 28px;
+            wrap: word-wrap;
+        }
+        if root.text != "": Text {
+            text: root.text;
+            font-size: Theme.body;
+            color: root.foreground;
+            width: root.available-width - 28px;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+            accessible-live-region: polite;
+        }
+        @children
+    }
+}
+
+/// A physical control, drawn as the button to press.
+component KeyCap inherits Rectangle {
+    in property <StepIcon> icon;
+    width: 30px;
+    height: 30px;
+    border-radius: 15px;
+    background: Theme.ink;
+    accessible-role: AccessibleRole.image;
+    accessible-label: root.icon == StepIcon.cable ? "USB cable"
+        : root.icon == StepIcon.apg ? "APG button (overlapping squares)"
+        : root.icon == StepIcon.gear ? "Settings button (gear)"
+        : root.icon == StepIcon.button-a ? "A button"
+        : root.icon == StepIcon.button-home ? "Home button"
+        : root.icon == StepIcon.side-button ? "Side button"
+        : "Power";
+    Image {
+        width: 17px;
+        height: 17px;
+        source: root.icon == StepIcon.cable ? @image-url("assets/step-cable.svg")
+            : root.icon == StepIcon.apg ? @image-url("assets/button-apg.svg")
+            : root.icon == StepIcon.gear ? @image-url("assets/button-gear.svg")
+            : root.icon == StepIcon.button-a ? @image-url("assets/button-a.svg")
+            : root.icon == StepIcon.button-home ? @image-url("assets/button-home.svg")
+            : root.icon == StepIcon.side-button ? @image-url("assets/step-side-button.svg")
+            : @image-url("assets/step-power.svg");
+        colorize: Theme.surface;
+    }
+}
+
+/// Steps in order, each with the control it uses at the end of the row.
+export component StepList inherits Card {
+    in property <[Step]> steps;
+    in property <length> available-width;
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        for step[index] in root.steps: Rectangle {
+            if index > 0: Rectangle { y: 0px; height: 1px; background: Theme.line; }
+            HorizontalLayout {
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 8px;
+                Text { text: index + 1; width: 16px; font-size: Theme.body; font-weight: 600; color: Theme.accent; vertical-alignment: center; accessible-role: none; }
+                Text {
+                    text: step.text;
+                    width: root.available-width - 50px - (step.second-icon != StepIcon.none ? 76px : 42px);
+                    font-size: 14px;
+                    color: Theme.ink;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+                    VerticalLayout { alignment: center; KeyCap { icon: step.icon; } }
+                    if step.second-icon != StepIcon.none: VerticalLayout { alignment: center; KeyCap { icon: step.second-icon; } }
+                }
+            }
+        }
+    }
+}
+
+component ProductCell inherits Pressable {
+    in property <ProductRow> item;
+    height: 46px;
+    Rectangle {
+        border-radius: Theme.radius;
+        border-width: root.item.selected ? 2px : 1px;
+        border-color: root.item.selected ? Theme.accent : root.hovered ? Theme.outline : Theme.line;
+        background: root.hovered ? Theme.sunken : Theme.surface;
+    }
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 6px;
+        alignment: center;
+        spacing: 1px;
+        Text { text: root.item.name; font-size: Theme.body; font-weight: 600; color: Theme.ink; overflow: elide; accessible-role: none; }
+        Text { text: (root.item.code == "" ? "No model code" : root.item.code) + (root.item.verified ? ", hardware verified" : ""); font-size: Theme.small; color: root.item.verified ? Theme.accent : Theme.muted; overflow: elide; accessible-role: none; }
+    }
+}
+
+/// Grid of products, used to browse the catalog and to answer an ambiguous USB match.
+export component ProductGrid inherits Rectangle {
+    in property <[ProductRow]> products;
+    in property <string> label;
+    /// Starts each cell's accessible label.
+    in property <string> verb;
+    in property <bool> show-support;
+    callback chosen(string);
+    property <int> columns: root.width >= 620px ? 4 : 3;
+    property <length> cell: (root.width - 6px * (root.columns - 1)) / root.columns;
+    height: ceil(root.products.length / root.columns) * 52px;
+    vertical-stretch: 0;
+    accessible-role: AccessibleRole.list;
+    accessible-label: root.label;
+    for row[index] in root.products: ProductCell {
+        x: mod(index, root.columns) * (root.cell + 6px);
+        y: floor(index / root.columns) * 52px;
+        width: root.cell;
+        item: row;
+        label: root.verb + row.name + (row.code == "" ? "" : ", " + row.code)
+            + (!root.show-support ? "" : row.verified ? ", hardware verified" : ", untested");
+        clicked => { root.chosen(row.id); }
+    }
+}
+
+/// Focus target for views that Escape closes.
+export component PanelView inherits FocusScope {
+    callback close();
+    init => { self.focus(); }
+    key-pressed(event) => {
+        if event.text == Key.Escape {
+            root.close();
+            return accept;
+        }
+        return reject;
+    }
+    @children
+}

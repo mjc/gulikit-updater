@@ -1,6 +1,10 @@
 //! Typed desktop updater state machine; no native I/O runs in this model.
-use crate::Page;
+use crate::{
+    Page,
+    products::{self, Product},
+};
 use gulikit_core::{
+    identity::ProductCategory,
     package::{Component, Model, PackageInfo},
     update::{Outcome, Progress, verify_restart},
     version::{VersionDecision, VersionPolicy},
@@ -19,11 +23,16 @@ pub struct DetectedController {
 #[derive(Debug)]
 pub enum Work {
     Inspect {
+        product: Product,
         component: Component,
         confirmed: bool,
     },
-    ChoosePackage(Component),
+    ChoosePackage {
+        product: Product,
+        component: Component,
+    },
     Update {
+        product: Product,
         expected_package: PackageInfo,
         policy: VersionPolicy,
         path: PathBuf,
@@ -38,8 +47,13 @@ pub enum Work {
         expected_receipt: ReceiptIdentity,
     },
     OpenAttempt,
-    ConfigureDemo(crate::demo::Profile),
+    ConfigureDemo {
+        product: Product,
+        component: Component,
+        profile: crate::demo::Profile,
+    },
     ChooseSample {
+        product: Product,
         component: Component,
         sample: crate::demo::SamplePackage,
     },
@@ -154,6 +168,7 @@ enum Phase {
 )]
 pub struct View<'a> {
     pub page: Page,
+    pub product: Product,
     pub component: Component,
     pub confirmed: bool,
     pub allow_downgrade: bool,
@@ -166,6 +181,8 @@ pub struct View<'a> {
     pub main_version: &'a str,
     pub bt_version: &'a str,
     pub installed: &'a str,
+    pub has_installed: bool,
+    pub has_target: bool,
     pub target: &'a str,
     pub filename: Cow<'a, str>,
     pub payload: &'a str,
@@ -185,6 +202,7 @@ pub struct View<'a> {
 }
 
 pub struct LiveApp {
+    product: Product,
     component: Component,
     phase: Phase,
     pending: Option<Job>,
@@ -194,8 +212,17 @@ pub struct LiveApp {
 
 impl Default for LiveApp {
     fn default() -> Self {
+        Self::for_product(products::kk3_max())
+    }
+}
+
+impl LiveApp {
+    /// Start disconnected on the product's first firmware component.
+    #[must_use]
+    pub fn for_product(product: Product) -> Self {
         Self {
-            component: Component::Main,
+            product,
+            component: products::first_component(product),
             phase: Phase::Disconnected {
                 package: None,
                 notice: String::new(),
@@ -206,9 +233,26 @@ impl Default for LiveApp {
             log: vec![],
         }
     }
-}
 
-impl LiveApp {
+    #[must_use]
+    pub const fn product(&self) -> Product {
+        self.product
+    }
+
+    /// Switch products, dropping the previous product's connection and package.
+    /// Refused while work is pending, a restart is unverified or a recovery hold is active.
+    pub fn select_product(&mut self, product: Product) -> bool {
+        if !self.can_switch_component() || product == self.product {
+            return false;
+        }
+        let log = std::mem::take(&mut self.log);
+        *self = Self {
+            log,
+            ..Self::for_product(product)
+        };
+        true
+    }
+
     #[must_use]
     pub fn is_busy(&self) -> bool {
         self.pending.is_some()
@@ -233,10 +277,12 @@ impl LiveApp {
     }
 
     /// Passive USB detection runs only when idle and never during active transfers,
-    /// completed verification, or recovery holds.
+    /// completed verification, or recovery holds. It is limited to the verified
+    /// product: other models share its update-mode USB IDs and must be inspected on request.
     #[must_use]
     pub fn can_auto_detect(&self) -> bool {
-        self.pending.is_none()
+        products::is_hardware_verified(self.product)
+            && self.pending.is_none()
             && matches!(
                 self.phase,
                 Phase::Disconnected { .. }
@@ -374,13 +420,17 @@ impl LiveApp {
         }
         self.pending = Some(Job::Inspect);
         Some(Work::Inspect {
+            product: self.product,
             component: self.component,
             confirmed: false,
         })
     }
 
     pub fn select_component(&mut self, component: Component) -> Option<Work> {
-        if !self.can_switch_component() || component == self.component {
+        if !self.can_switch_component()
+            || component == self.component
+            || products::component_spec(self.product, component).is_none()
+        {
             return None;
         }
         self.component = component;
@@ -397,7 +447,10 @@ impl LiveApp {
             return None;
         }
         self.pending = Some(Job::Package);
-        Some(Work::ChoosePackage(self.component))
+        Some(Work::ChoosePackage {
+            product: self.product,
+            component: self.component,
+        })
     }
 
     /// Select an inspected archive download without opening a file picker.
@@ -490,14 +543,19 @@ impl LiveApp {
         if self.pending.is_some() {
             return None;
         }
-        *self = Self::default();
+        *self = Self::for_product(self.product);
         self.pending = Some(Job::Inspect);
-        Some(Work::ConfigureDemo(profile))
+        Some(Work::ConfigureDemo {
+            product: self.product,
+            component: self.component,
+            profile,
+        })
     }
 
     pub fn choose_sample(&mut self, sample: crate::demo::SamplePackage) -> Option<Work> {
         self.choose_package()?;
         Some(Work::ChooseSample {
+            product: self.product,
             component: self.component,
             sample,
         })
@@ -612,6 +670,7 @@ impl LiveApp {
             return None;
         };
         let work = Work::Update {
+            product: self.product,
             expected_package: package.info.clone(),
             policy,
             path: package.path.clone(),
@@ -664,12 +723,24 @@ impl LiveApp {
             Phase::Connected { .. } => self.start(),
             Phase::Writing { .. } | Phase::RecoveryHold { .. } => None,
             Phase::AwaitingRestart { .. } => self.start_verify("Reading the restarted controller…"),
-            Phase::Verified { .. } => self.select_component(if self.component == Component::Main {
-                Component::Bluetooth
-            } else {
-                Component::Main
-            }),
+            Phase::Verified { .. } => {
+                if let Some(component) = self.other_component() {
+                    self.select_component(component)
+                } else {
+                    self.dismiss_verification();
+                    None
+                }
+            }
         }
+    }
+
+    /// The product's other firmware component, when it has two.
+    fn other_component(&self) -> Option<Component> {
+        let other = match self.component {
+            Component::Main => Component::Bluetooth,
+            Component::Bluetooth => Component::Main,
+        };
+        products::component_spec(self.product, other).map(|_| other)
     }
 
     fn take_package(&mut self) -> Option<Selected> {
@@ -706,9 +777,21 @@ impl LiveApp {
         }
     }
 
+    fn enrich_error(&self, error: String) -> String {
+        if products::is_hardware_verified(self.product) {
+            enrich_error_for_host(
+                error,
+                self.component,
+                gulikit_platform::host::Host::current(),
+            )
+        } else {
+            error
+        }
+    }
+
     fn handle_error(&mut self, error: String, worker_failed: bool) {
         let job = self.pending.take();
-        let message = enrich_error(error, self.component);
+        let message = self.enrich_error(error);
         self.log.push(message.clone());
         match job {
             Some(Job::Transfer) => {
@@ -933,11 +1016,18 @@ impl LiveApp {
             return;
         }
         let attachment = Attachment::from(&inspection.target);
+        let mut entry = format!(
+            "{} {}: {}",
+            products::short_name(self.product),
+            inspection.component,
+            inspection.installed_version
+        );
         let cleanup = inspection.cleanup_errors.join("\n");
-        self.log.push(format!(
-            "{}: {}\n{}",
-            inspection.component, inspection.installed_version, cleanup
-        ));
+        if !cleanup.is_empty() {
+            entry.push('\n');
+            entry.push_str(&cleanup);
+        }
+        self.log.push(entry);
         self.last_auto_detected = Some(DetectedController {
             component: inspection.component,
             attachment,
@@ -968,7 +1058,7 @@ impl LiveApp {
     fn selected(&mut self, path: PathBuf, info: PackageInfo) {
         self.pending = None;
         if info.model != Model::Kk3Max || info.component != self.component {
-            let message = "Package does not match this controller component.".to_owned();
+            let message = "This package is for a different model or component.".to_owned();
             match &mut self.phase {
                 Phase::Connected {
                     package,
@@ -1165,20 +1255,25 @@ impl LiveApp {
             return;
         }
         let message = if !raw_notice.is_empty() {
-            enrich_error(raw_notice, self.component)
+            self.enrich_error(raw_notice)
         } else if let Some(observation) = &result.verification {
             if observation.generation == observation.previous_generation {
                 "Controller has not restarted yet. Power it on normally once, then re-enter update mode."
                     .into()
             } else if observation.version != observation.expected_version {
-                if observation.component == Component::Main {
+                if !products::is_hardware_verified(self.product) {
                     format!(
-                        "Controller still reports {} instead of {}. Turn it on normally once (with USB-C power if battery is low), then re-enter APG + A — or click Done.",
+                        "The device still reports {} instead of {}. Start it normally once, then enter update mode again, or choose Done.",
+                        observation.version, observation.expected_version
+                    )
+                } else if observation.component == Component::Main {
+                    format!(
+                        "Controller still reports {} instead of {}. Turn it on normally once (with USB-C power if battery is low), then re-enter APG + A, or choose Done.",
                         observation.version, observation.expected_version
                     )
                 } else {
                     format!(
-                        "Controller still reports {} instead of {}. Power off and on normally, then re-enter update mode — or click Done.",
+                        "Controller still reports {} instead of {}. Power off and on normally, then re-enter update mode, or choose Done.",
                         observation.version, observation.expected_version
                     )
                 }
@@ -1212,6 +1307,8 @@ impl LiveApp {
         ) {
             return;
         }
+        // Operation records are written, and validated on load, for the KK3 Max only.
+        self.product = products::kk3_max();
         self.component = prior.component;
         let unfinalized = prior
             .record
@@ -1255,7 +1352,7 @@ impl LiveApp {
                 },
                 package: None,
                 previous_version: None,
-                notice: "Reconnect the controller in update mode to verify automatically, or click Check version. This record cannot resume a transfer.".into(),
+                notice: "Reconnect the controller in update mode to verify automatically, or choose Check version. This record cannot resume a transfer.".into(),
                 warning: false,
             };
         } else {
@@ -1342,11 +1439,11 @@ impl LiveApp {
                     )
                 } else if self.is_downgrade() && *policy == VersionPolicy::UpgradeOnly {
                     (
-                        "Selected version is older than installed firmware. Allow downgrade below to continue.",
+                        "Selected version is older than installed firmware. Allow the downgrade to continue.",
                         true,
                     )
                 } else if self.is_reinstall() {
-                    ("Controller is already on this version.", false)
+                    ("This version is already installed.", false)
                 } else if self.selected_decision(*policy) != Some(VersionDecision::Eligible) {
                     (
                         "Installed version cannot be updated with this package.",
@@ -1360,16 +1457,17 @@ impl LiveApp {
                 invalid_progress: true,
                 ..
             } => (RetryBlock::UncertainOutcome.message(), true),
-            Phase::Writing { .. } => (
+            Phase::Writing { .. } if self.product.category == ProductCategory::Controller => (
                 "Keep USB-C connected until the controller powers off automatically.",
                 false,
             ),
+            Phase::Writing { .. } => ("Keep the device connected until the transfer ends.", false),
             Phase::AwaitingRestart {
                 notice, warning, ..
             } => {
                 if notice.is_empty() {
                     (
-                        "Verification pending. Re-enter update mode after normal restart and version check runs automatically.",
+                        "Verification pending. Restart normally, then enter update mode again so the new version can be read.",
                         false,
                     )
                 } else {
@@ -1395,22 +1493,20 @@ impl LiveApp {
 
     fn primary_label(&self) -> Cow<'_, str> {
         match &self.phase {
-            Phase::Disconnected { .. } => "Inspect controller".into(),
+            Phase::Disconnected { .. } => "Inspect device".into(),
             Phase::Connected { package: None, .. } => "Select firmware".into(),
             Phase::Connected { .. } if self.is_reinstall() => "Up to date".into(),
             Phase::Connected { .. } if self.is_downgrade() => {
-                format!("Downgrade to {}  →", self.target_version()).into()
+                format!("Downgrade to {}", self.target_version()).into()
             }
-            Phase::Connected { .. } => format!("Update to {}  →", self.target_version()).into(),
+            Phase::Connected { .. } => format!("Update to {}", self.target_version()).into(),
             Phase::Writing { .. } => "Updating…".into(),
-            Phase::AwaitingRestart { .. } => "Check version  →".into(),
-            Phase::Verified { .. } => {
-                if self.component == Component::Main {
-                    "Bluetooth firmware  →".into()
-                } else {
-                    "Main firmware  →".into()
-                }
-            }
+            Phase::AwaitingRestart { .. } => "Check version".into(),
+            Phase::Verified { .. } => match self.other_component() {
+                Some(Component::Bluetooth) => "Continue to Bluetooth".into(),
+                Some(Component::Main) => "Continue to Main".into(),
+                None => "Done".into(),
+            },
             Phase::RecoveryHold { .. } => "Update stopped".into(),
         }
     }
@@ -1429,6 +1525,13 @@ impl LiveApp {
         );
         View {
             page: self.page(),
+            product: self.product,
+            has_installed: self.current_installed_version().is_some(),
+            has_target: self.has_selected_package()
+                || matches!(
+                    self.phase,
+                    Phase::AwaitingRestart { .. } | Phase::Verified { .. }
+                ),
             component: self.component,
             confirmed: connected,
             allow_downgrade,
@@ -1546,10 +1649,6 @@ fn next_phase_after_transfer(
             }
         }
     }
-}
-
-fn enrich_error(error: String, component: Component) -> String {
-    enrich_error_for_host(error, component, gulikit_platform::host::Host::current())
 }
 
 fn enrich_error_for_host(

@@ -1,0 +1,377 @@
+// The update itself, one phase at a time.
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ActionButton, Body, Card, CheckRow, Heading, Notice, StepList, Title, Tone } from "controls.slint";
+import { Page, ProductView, ViewState } from "model.slint";
+
+component Version inherits VerticalLayout {
+    in property <string> name;
+    in property <string> value;
+    in property <bool> next;
+    in property <length> figure;
+    spacing: 2px;
+    alignment: center;
+    Text { text: root.name; font-size: Theme.body; color: Theme.muted; }
+    Text {
+        text: root.value;
+        height: 72px;
+        font-size: root.figure;
+        font-weight: 600;
+        letter-spacing: root.figure > 40px ? -2px : -0.5px;
+        color: root.next ? Theme.accent : Theme.ink;
+        vertical-alignment: center;
+    }
+}
+
+component PackagePicker inherits VerticalLayout {
+    in property <ViewState> state;
+    in property <bool> demo-mode;
+    in-out property <bool> details-open;
+    in-out property <int> selected-index;
+    in property <length> available-width;
+    callback choose-file();
+    callback archive-select(string);
+    callback archive-download();
+    callback archive-refresh();
+    property <bool> has-archive: !root.demo-mode && root.state.archive-releases.length > 0;
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 8px;
+        if root.has-archive: ComboBox {
+            horizontal-stretch: 1;
+            min-width: 100px;
+            height: 34px;
+            model: root.state.archive-releases;
+            current-index <=> root.selected-index;
+            enabled: root.state.can-choose-package;
+            accessible-label: "Target firmware version";
+            selected(value) => { root.archive-select(value); }
+        }
+        if !root.has-archive: Heading { text: "Firmware file"; vertical-alignment: center; horizontal-stretch: 1; }
+        if root.has-archive && !root.state.has-target: ActionButton {
+            text: root.state.archive-busy ? "Downloading…" : "Download " + root.state.archive-version;
+            enabled: root.state.can-choose-package && root.state.archive-can-download;
+            clicked => { root.archive-download(); }
+        }
+        ActionButton {
+            text: "Local ZIP…";
+            enabled: root.state.can-choose-package;
+            clicked => { root.choose-file(); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        Text {
+            text: root.state.archive-busy ? "Downloading and verifying the original ZIP…"
+                : root.state.has-target ? root.state.filename + ", " + root.state.payload
+                : root.demo-mode ? "Choose a simulated package with Local ZIP."
+                : root.state.archive-failed || !root.has-archive ? root.state.archive-status
+                : "Nothing selected yet. Downloads are checked against published hashes.";
+            font-size: Theme.small;
+            color: Theme.muted;
+            wrap: root.state.has-target ? char-wrap : word-wrap;
+            min-width: 0px;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        if !root.demo-mode: VerticalLayout {
+            alignment: center;
+            ActionButton {
+                text: root.state.archive-refreshing ? "Refreshing…" : "Refresh list";
+                quiet: true;
+                enabled: root.state.archive-can-refresh;
+                clicked => { root.archive-refresh(); }
+            }
+        }
+        if root.state.has-target: VerticalLayout {
+            alignment: center;
+            ActionButton {
+                text: root.details-open ? "Hide details" : "Details";
+                quiet: true;
+                clicked => { root.details-open = !root.details-open; }
+            }
+        }
+    }
+    if root.details-open && root.state.has-target: TextInput {
+        text: (root.demo-mode ? "Simulated package, not read from disk" : "Original ZIP, contents verified")
+            + "\nPayload SHA-256: " + root.state.digest
+            + (!root.demo-mode && root.state.archive-revision != "" ? "\nArchive revision: " + root.state.archive-revision : "");
+        width: root.available-width;
+        read-only: true;
+        single-line: false;
+        wrap: char-wrap;
+        font-size: Theme.small;
+        color: Theme.muted;
+        accessible-label: "Package details";
+        selection-background-color: Theme.accent;
+        selection-foreground-color: Theme.surface;
+    }
+}
+
+component Milestone inherits HorizontalLayout {
+    in property <string> text;
+    in property <bool> done;
+    in property <bool> active;
+    spacing: 12px;
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        Rectangle {
+            width: 20px;
+            height: 20px;
+            border-radius: 10px;
+            background: root.done ? Theme.accent : transparent;
+            border-width: root.active ? 6px : 1.5px;
+            border-color: root.done || root.active ? Theme.accent : Theme.outline;
+            if root.done: Image { source: @image-url("assets/check.svg"); colorize: Theme.surface; width: 14px; height: 14px; }
+        }
+    }
+    Text {
+        text: root.text;
+        font-size: 14px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? Theme.ink : Theme.muted;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        accessible-label: root.text + (root.done ? ", done" : root.active ? ", in progress" : ", not started");
+    }
+}
+
+component Transfer inherits Card {
+    in property <ViewState> state;
+    VerticalLayout {
+        padding: 24px;
+        spacing: 12px;
+        HorizontalLayout {
+            Text { text: round(root.state.progress * 100) + "%"; height: 64px; font-size: 60px; font-weight: 600; letter-spacing: -2.5px; color: Theme.accent; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: end;
+                padding-bottom: 6px;
+                Body { text: root.state.transfer-label; horizontal-alignment: right; }
+            }
+        }
+        Rectangle {
+            height: 10px;
+            border-radius: 5px;
+            background: Theme.accent-soft;
+            clip: true;
+            Rectangle {
+                x: 0px;
+                width: parent.width * root.state.progress;
+                border-radius: 5px;
+                background: Theme.accent;
+                animate width { duration: 120ms; }
+            }
+            accessible-role: progress-indicator;
+            accessible-label: "Firmware transfer";
+            accessible-value-minimum: 0;
+            accessible-value-maximum: 100;
+            accessible-value: round(root.state.progress * 100);
+        }
+        VerticalLayout {
+            padding-top: 8px;
+            spacing: 12px;
+            Milestone { text: "Package checked"; done: true; }
+            Milestone { text: "Writing firmware"; active: true; }
+            Milestone { text: "Restart the device"; }
+            Milestone { text: "Read the new version back"; }
+        }
+    }
+}
+
+export component UpdaterView inherits Rectangle {
+    in property <ViewState> state;
+    in property <ProductView> product;
+    in property <bool> demo-mode;
+    in property <bool> allow-downgrade;
+    in property <bool> primary-enabled;
+    in property <string> primary-label;
+    in-out property <bool> details-open;
+    in-out property <int> archive-selected-index;
+    callback primary-action();
+    callback reinstall-action();
+    callback inspect-controller();
+    callback dismiss-verification();
+    callback set-allow-downgrade(bool);
+    callback choose-file();
+    callback cancel-operation();
+    callback archive-select(string);
+    callback archive-download();
+    callback archive-refresh();
+    callback open-log();
+
+    property <Page> page: root.state.page;
+    property <length> inner: root.width - 2 * Theme.margin;
+    property <bool> selecting: root.page == Page.connect || root.page == Page.ready;
+
+    VerticalLayout {
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                padding-left: Theme.margin;
+                padding-right: Theme.margin;
+                padding-top: 14px;
+                padding-bottom: 12px;
+                spacing: 14px;
+                alignment: start;
+
+                if root.page == Page.verified: HorizontalLayout {
+                    alignment: start;
+                    padding-top: 6px;
+                    Rectangle {
+                        width: 64px;
+                        height: 64px;
+                        border-radius: 32px;
+                        background: Theme.accent;
+                        Image { source: @image-url("assets/check.svg"); colorize: Theme.surface; width: 38px; height: 38px; }
+                    }
+                }
+                Title {
+                    width: root.inner;
+                    text: root.page == Page.connect ? "Enter update mode"
+                        : root.page == Page.ready ? root.state.component-name
+                        : root.page == Page.writing ? "Updating to " + root.state.target
+                        : root.page == Page.restart ? "Restart to finish"
+                        : root.page == Page.verified ? root.state.component-name + " " + root.state.installed + " is installed"
+                        : "Update stopped";
+                }
+
+                if !root.product.verified && (root.selecting || root.page == Page.writing): Notice {
+                    tone: warning;
+                    available-width: root.inner;
+                    title: "Untested — at your own risk";
+                    text: "Not tested on hardware. Make sure the label and firmware are both " + (root.product.code == "" ? root.product.name : root.product.code) + ".";
+                }
+
+                // Before connecting, the notice explains the last attempt, so it leads the page.
+                if root.state.notice != "" && (root.page == Page.connect || root.page == Page.failed): Notice {
+                    available-width: root.inner;
+                    text: root.state.notice;
+                    tone: root.page == Page.failed ? Tone.hold : root.state.warning ? Tone.warning : Tone.info;
+                }
+
+                if root.page == Page.connect: StepList { steps: root.product.entry; available-width: root.inner; }
+                // A notice about this attempt replaces the general hint.
+                if root.page == Page.connect && !(root.state.warning && root.state.notice != ""): Body { text: root.product.connect-hint; width: root.inner; }
+                if root.page == Page.connect && root.product.id == "ns39": Body {
+                    text: "Switching modes? Hold Mode to power off, turn on normally once, then power off again.";
+                    width: root.inner;
+                }
+
+                if root.page == Page.writing: Transfer { state: root.state; }
+
+                if root.page == Page.restart: StepList { steps: root.product.restart; available-width: root.inner; }
+                if root.page == Page.restart: Body { text: root.product.restart-hint; width: root.inner; }
+
+                if root.page == Page.verified: Body {
+                    text: "A fresh read after the restart confirmed the version. You can disconnect the device now.";
+                    font-size: 15px;
+                    width: root.inner;
+                }
+
+                if root.page == Page.failed: Heading { text: "What to do now"; font-size: 18px; }
+                if root.page == Page.failed: Body { text: "Keep USB connected and leave the device unchanged until you inspect the operation record."; font-size: 15px; color: Theme.ink; width: root.inner; }
+                if root.page == Page.failed: Body { text: "The activity log lists the record's location and the last confirmed step. Updating stays locked for this session."; font-size: 15px; color: Theme.ink; width: root.inner; }
+
+                if root.selecting: Card {
+                    VerticalLayout {
+                        if root.page == Page.ready: HorizontalLayout {
+                            property <length> figure: root.state.installed.character-count > 5 || (root.state.has-target && root.state.target.character-count > 5) ? 30px : 64px;
+                            padding: 20px;
+                            padding-top: 16px;
+                            padding-bottom: 12px;
+                            spacing: 28px;
+                            alignment: start;
+                            Version { name: "Installed"; value: root.state.has-installed ? root.state.installed : "Unknown"; figure: parent.figure; }
+                            if root.state.has-target: VerticalLayout {
+                                alignment: center;
+                                padding-top: 18px;
+                                Image { source: @image-url("assets/arrow.svg"); colorize: Theme.outline; width: 24px; height: 24px; }
+                            }
+                            if root.state.has-target: Version { name: "Selected"; value: root.state.target; next: true; figure: parent.figure; }
+                        }
+                        if root.page == Page.ready: Rectangle { height: 1px; background: Theme.line; }
+                        VerticalLayout {
+                            padding: 14px;
+                            padding-bottom: 10px;
+                            PackagePicker {
+                                state: root.state;
+                                demo-mode: root.demo-mode;
+                                available-width: root.inner - 28px;
+                                details-open <=> root.details-open;
+                                selected-index <=> root.archive-selected-index;
+                                choose-file => { root.choose-file(); }
+                                archive-select(value) => { root.archive-select(value); }
+                                archive-download => { root.archive-download(); }
+                                archive-refresh => { root.archive-refresh(); }
+                            }
+                        }
+                    }
+                }
+
+                if root.state.notice != "" && (root.page == Page.ready || root.page == Page.writing || root.page == Page.restart || (root.page == Page.verified && root.state.warning)): Notice {
+                    available-width: root.inner;
+                    text: root.state.notice;
+                    tone: root.state.warning ? Tone.warning : Tone.info;
+                    if root.state.can-allow-downgrade: CheckRow {
+                        text: "Allow downgrade to " + root.state.target;
+                        checked: root.allow-downgrade;
+                        enabled: !root.state.busy;
+                        clicked => { root.set-allow-downgrade(!root.allow-downgrade); }
+                    }
+                }
+                if root.page == Page.ready && root.state.has-target && root.state.archive-version == root.state.target && root.state.archive-changelog != "": VerticalLayout {
+                    padding-top: 6px;
+                    spacing: 4px;
+                    Heading { text: "Changes in " + root.state.archive-version; }
+                    Body { text: root.state.archive-changelog; font-size: 14px; color: Theme.ink; width: root.inner; }
+                }
+                if root.page == Page.ready && root.product.verified: Body {
+                    text: "Several GuliKit models share this update mode. Update only if the label reads " + root.product.code + ".";
+                    width: root.inner;
+                }
+            }
+        }
+        HorizontalLayout {
+            vertical-stretch: 0;
+            padding-left: Theme.margin;
+            padding-right: Theme.margin;
+            padding-top: 12px;
+            padding-bottom: 20px;
+            spacing: 8px;
+            height: 76px;
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 8px;
+                    if root.page == Page.ready: ActionButton {
+                        text: "Read version again";
+                        enabled: !root.state.busy;
+                        clicked => { root.inspect-controller(); }
+                    }
+                    if root.page == Page.writing: ActionButton { text: "Cancel"; clicked => { root.cancel-operation(); } }
+                    if root.page == Page.failed: ActionButton { text: "View activity log"; clicked => { root.open-log(); } }
+                    if root.state.can-dismiss-verification && (root.page == Page.restart || root.state.components.length > 1): ActionButton {
+                        text: "Done";
+                        clicked => { root.dismiss-verification(); }
+                    }
+                    if root.page == Page.ready && root.state.can-reinstall: ActionButton {
+                        text: "Reinstall " + root.state.target;
+                        enabled: !root.state.busy && !root.state.archive-busy;
+                        clicked => { root.reinstall-action(); }
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.page != Page.writing && root.page != Page.failed: ActionButton {
+                text: root.primary-label;
+                primary: true;
+                enabled: root.primary-enabled;
+                clicked => { root.primary-action(); }
+            }
+        }
+    }
+}

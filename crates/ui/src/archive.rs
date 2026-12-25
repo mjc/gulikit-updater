@@ -1,5 +1,6 @@
 //! Controller independent browser for the public firmware archive.
 
+use crate::products::{self, Product};
 use gulikit_archive::{
     ArchiveClient, ArchiveSnapshot, Component as ArchiveComponent, ReleaseRecord,
     manifest::HashTarget,
@@ -33,6 +34,8 @@ pub struct ArchiveView {
     pub can_download: bool,
     pub busy: bool,
     pub refreshing: bool,
+    /// The latest refresh or download failed; `status` explains why.
+    pub failed: bool,
 }
 
 #[derive(Debug)]
@@ -58,7 +61,14 @@ pub enum Request {
     Shutdown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastRequest {
+    Succeeded,
+    Failed,
+}
+
 pub struct ArchiveBrowser {
+    product: Product,
     component: Component,
     snapshot: Option<ArchiveSnapshot>,
     records: Vec<ReleaseRecord>,
@@ -67,6 +77,7 @@ pub struct ArchiveBrowser {
     status: String,
     busy: bool,
     refreshing: bool,
+    last_request: LastRequest,
     requests: Sender<Request>,
     worker_cancelled: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -94,6 +105,7 @@ impl ArchiveBrowser {
         });
         (
             Self {
+                product: products::kk3_max(),
                 component: Component::Main,
                 snapshot: None,
                 records: Vec::new(),
@@ -107,6 +119,7 @@ impl ArchiveBrowser {
                 .into(),
                 busy: false,
                 refreshing: enabled,
+                last_request: LastRequest::Succeeded,
                 requests,
                 worker_cancelled: cancelled,
                 handle: Some(handle),
@@ -123,6 +136,7 @@ impl ArchiveBrowser {
     #[must_use]
     pub fn from_snapshot(snapshot: ArchiveSnapshot, requests: Sender<Request>) -> Self {
         let mut browser = Self {
+            product: products::kk3_max(),
             component: Component::Main,
             snapshot: Some(snapshot),
             records: Vec::new(),
@@ -131,6 +145,7 @@ impl ArchiveBrowser {
             status: "Cached archive snapshot loaded.".into(),
             busy: false,
             refreshing: false,
+            last_request: LastRequest::Succeeded,
             requests,
             worker_cancelled: Arc::new(AtomicBool::new(false)),
             handle: None,
@@ -175,6 +190,7 @@ impl ArchiveBrowser {
                 Ok(ArchiveEvent::Failed(error)) => {
                     self.busy = false;
                     self.refreshing = false;
+                    self.last_request = LastRequest::Failed;
                     self.status = format!("Archive operation failed. {error}");
                     if self.pending_download.take().as_deref() == self.selected_path.as_deref()
                         && self.selected_path.is_some()
@@ -202,15 +218,18 @@ impl ArchiveBrowser {
     fn apply_snapshot(&mut self, result: Result<Option<ArchiveSnapshot>, String>, success: &str) {
         match result {
             Ok(snapshot) => {
+                self.last_request = LastRequest::Succeeded;
                 if let Some(snapshot) = snapshot {
                     self.snapshot = Some(snapshot);
                     self.status = success.into();
                 } else {
-                    self.status = "No cached firmware archive. Refresh to load releases.".into();
+                    self.status =
+                        "No cached firmware list. Refresh it or choose a local ZIP.".into();
                 }
                 self.rebuild_records();
             }
             Err(error) => {
+                self.last_request = LastRequest::Failed;
                 self.status = if self.snapshot.is_some() {
                     format!("Could not refresh archive; showing cached releases. {error}")
                 } else {
@@ -222,12 +241,13 @@ impl ArchiveBrowser {
 
     fn rebuild_records(&mut self) {
         let previous = self.selected_path.clone();
+        let slug = product_slug(self.product);
         self.records = self.snapshot.as_ref().map_or_else(Vec::new, |snapshot| {
             snapshot
                 .index()
                 .releases()
                 .iter()
-                .filter(|record| record.metadata().product == "kk3-max")
+                .filter(|record| record.metadata().product == slug)
                 .filter(|record| match (self.component, record.component()) {
                     (Component::Main, ArchiveComponent::Base)
                     | (Component::Bluetooth, ArchiveComponent::Bluetooth) => true,
@@ -246,8 +266,19 @@ impl ArchiveBrowser {
             .filter(|path| self.records.iter().any(|record| record.path() == path))
             .or_else(|| self.records.first().map(|record| record.path().to_owned()));
         if self.records.is_empty() && self.snapshot.is_some() {
-            self.status = "No releases are archived for this component.".into();
+            self.status = "No releases are archived for this component. Choose a local ZIP.".into();
         }
+    }
+
+    /// Show releases for another product and component.
+    pub fn set_product(&mut self, product: Product, component: Component) -> bool {
+        if self.busy || (self.product == product && self.component == component) {
+            return false;
+        }
+        self.product = product;
+        self.component = component;
+        self.rebuild_records();
+        true
     }
 
     pub fn set_component(&mut self, component: Component) -> bool {
@@ -308,6 +339,7 @@ impl ArchiveBrowser {
             return;
         };
         self.busy = true;
+        self.last_request = LastRequest::Succeeded;
         self.status = "Downloading and verifying original ZIP…".into();
         if self
             .requests
@@ -369,6 +401,7 @@ impl ArchiveBrowser {
             can_download: !self.busy && selected.is_some(),
             busy: self.busy,
             refreshing: self.refreshing,
+            failed: self.last_request == LastRequest::Failed,
         }
     }
 }
@@ -451,6 +484,31 @@ fn archive_worker(
             }
             Request::Shutdown => break,
         }
+    }
+}
+
+/// Product namespace used by the published firmware archive.
+fn product_slug(product: Product) -> &'static str {
+    match product.id {
+        "ns39" => "kk3-max",
+        "ns38" => "kk3-pro",
+        "ns37" => "kk3-ns37",
+        "ns09t" => "kk2t",
+        "kingkong-2" => "kingkong2",
+        "kingkong-2-pro" => "kingkong2-pro",
+        "kingkong-original" => "kingkong",
+        "kingkong-pro-original" => "kingkong-pro",
+        "ns68" => "tt-pro",
+        "ns69" => "tt-max",
+        "ns18" => "elves",
+        "ns19" => "elves-pro",
+        "ns58" => "elves-2",
+        "ns59" => "elves-2-pro",
+        "ns36" => "goku-2",
+        "pc05" => "hyperlink-2-pc05",
+        "ns35" => "switch-2-dock-ns35",
+        // The remaining catalog IDs match their archive namespace.
+        id => id,
     }
 }
 

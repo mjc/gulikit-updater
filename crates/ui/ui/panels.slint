@@ -1,0 +1,107 @@
+// App-wide panels that temporarily replace the product view.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ActionButton, Body, Heading, PanelView, Title } from "controls.slint";
+
+export component LogView inherits PanelView {
+    in property <string> log;
+    VerticalLayout {
+        padding: Theme.margin;
+        padding-top: 14px;
+        padding-bottom: 24px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 8px;
+            vertical-stretch: 0;
+            Title { text: "Activity log"; horizontal-stretch: 1; }
+            ActionButton { text: "Copy log"; enabled: root.log != ""; clicked => { log-text.select-all(); log-text.copy(); } }
+            ActionButton { text: "Close log"; clicked => { root.close(); } }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.sunken;
+            border-radius: 12px;
+            clip: true;
+            ScrollView {
+                content-width: self.width;
+                horizontal-scrollbar-policy: always-off;
+                VerticalLayout {
+                    padding: 16px;
+                    if root.log == "": Body { text: "Nothing recorded yet."; }
+                    log-text := TextInput {
+                        text: root.log;
+                        accessible-label: "Activity log text";
+                        read-only: true;
+                        single-line: false;
+                        font-size: Theme.body;
+                        wrap: word-wrap;
+                        color: Theme.ink;
+                        selection-background-color: Theme.accent;
+                        selection-foreground-color: Theme.surface;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Choices inherits VerticalLayout {
+    in property <string> heading;
+    in property <[string]> names;
+    in property <bool> enabled;
+    callback chosen(int);
+    horizontal-stretch: 1;
+    // Equal bases keep the three columns the same width.
+    min-width: 140px;
+    preferred-width: 140px;
+    spacing: 6px;
+    alignment: start;
+    Heading { text: root.heading; }
+    for name[index] in root.names: ActionButton {
+        text: name;
+        enabled: root.enabled;
+        clicked => { root.chosen(index); }
+    }
+}
+
+export component DemoView inherits PanelView {
+    in property <bool> enabled-choices;
+    in property <bool> can-choose-package;
+    callback scenario-selected(int);
+    callback select-package(int);
+    callback usb-selected(int);
+    VerticalLayout {
+        padding: Theme.margin;
+        padding-top: 14px;
+        spacing: 12px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 8px;
+            Title { text: "Demo controls"; horizontal-stretch: 1; }
+            ActionButton { text: "Close demo controls"; clicked => { root.close(); } }
+        }
+        Body { text: "Everything here is simulated. Demo mode never touches USB, files or the network."; }
+        HorizontalLayout {
+            padding-top: 8px;
+            spacing: 14px;
+            Choices {
+                heading: "Device condition";
+                names: ["Normal device", "Already current", "Newer version", "Identity failure", "Transfer failure", "Verification failure", "Unknown version"];
+                enabled: root.enabled-choices;
+                chosen(index) => { root.scenario-selected(index); }
+            }
+            Choices {
+                heading: "Sample package";
+                names: ["Matching package", "Wrong model", "Wrong component", "Long filename"];
+                enabled: root.can-choose-package;
+                chosen(index) => { root.select-package(index); }
+            }
+            Choices {
+                heading: "USB scan result";
+                names: ["No device", "KK3 Pro identified", "Shared USB ID", "Conflicting IDs", "Two devices"];
+                enabled: root.enabled-choices;
+                chosen(index) => { root.usb-selected(index); }
+            }
+        }
+    }
+}

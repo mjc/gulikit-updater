@@ -468,7 +468,8 @@ fn inspection_identifies_from_usb_without_manual_confirmation_and_only_emits_a_r
         app.connect(),
         Some(Work::Inspect {
             component: Component::Main,
-            confirmed: false
+            confirmed: false,
+            ..
         })
     ));
     assert!(
@@ -767,7 +768,8 @@ fn choosing_the_other_mode_waits_for_instructions_then_explicit_inspection() {
             app.primary(),
             Some(Work::Inspect {
                 component: Component::Bluetooth,
-                confirmed: false
+                confirmed: false,
+                ..
             })
         ));
     }
@@ -858,7 +860,7 @@ fn selected_bluetooth_release_drives_the_version_and_update_label() {
         info,
     });
     assert_eq!(app.view().target, "3.24");
-    assert_eq!(app.view().primary_label, "Update to 3.24  →");
+    assert_eq!(app.view().primary_label, "Update to 3.24");
 }
 
 #[test]
@@ -1092,6 +1094,7 @@ fn auto_detect_inspects_main_and_switches_to_bluetooth_on_connect() {
         Some(Work::Inspect {
             component: Component::Main,
             confirmed: false,
+            ..
         })
     ));
     assert!(
@@ -1122,6 +1125,7 @@ fn auto_detect_inspects_main_and_switches_to_bluetooth_on_connect() {
         Some(Work::Inspect {
             component: Component::Bluetooth,
             confirmed: false,
+            ..
         })
     ));
 
@@ -1132,6 +1136,7 @@ fn auto_detect_inspects_main_and_switches_to_bluetooth_on_connect() {
         Some(Work::Inspect {
             component: Component::Bluetooth,
             confirmed: false,
+            ..
         })
     ));
     assert_eq!(fresh.view().component, Component::Bluetooth);
@@ -1177,6 +1182,7 @@ fn auto_detect_handles_disconnect_selected_package_and_never_loops_or_bypasses_h
         Some(Work::Inspect {
             component: Component::Main,
             confirmed: false,
+            ..
         })
     ));
     app.accept(Event::Inspected(inspection()));

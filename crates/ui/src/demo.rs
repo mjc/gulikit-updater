@@ -2,13 +2,19 @@
 use crate::{
     backend::Device,
     live::{Event, Work},
+    products::{self, Product},
 };
+use gulikit_core::profile::UsbId;
 use gulikit_core::{
+    identity::{
+        IdentificationReport, SHARED_RUNTIME_ZHIXU_USB, SHARED_UPDATE_BLUETOOTH_USB,
+        SHARED_UPDATE_MAIN_USB, UsbDeviceObservation,
+    },
     package::{Component, Model, PackageInfo, catalog},
     update::{Outcome, Progress, TransferRecord, Verification, verify_restart},
     version::{BT_SIGNATURE, MainVersion, VersionDecision, VersionPolicy, bluetooth_info},
 };
-use gulikit_platform::discovery::NativeCandidate;
+use gulikit_platform::discovery::{NativeCandidate, identify_gulikit_devices};
 use gulikit_updater::updater::{
     self, Attachment, Attempt, Inspection, PriorAttempt, Readback, ReceiptIdentity,
     VerificationTransfer,
@@ -38,10 +44,60 @@ pub enum SamplePackage {
     LongFilename,
 }
 
+/// Simulated read-only USB identification results.
+#[derive(Clone, Copy, Debug)]
+pub enum UsbSample {
+    None,
+    Identified,
+    SharedId,
+    Conflicting,
+    TwoDevices,
+}
+
+/// Classify simulated USB observations through the real identification catalog.
+#[must_use]
+pub fn usb_sample(sample: UsbSample) -> IdentificationReport {
+    let observe =
+        |ancestor, usb: UsbId, product: Option<&str>, volume: Option<&str>| UsbDeviceObservation {
+            ancestor,
+            generation: 1,
+            usb,
+            manufacturer: None,
+            product_string: product.map(Into::into),
+            bcd_device: None,
+            storage_vendor: None,
+            storage_product: None,
+            volume_label: volume.map(Into::into),
+        };
+    let shared = observe(2, SHARED_RUNTIME_ZHIXU_USB, None, None);
+    let observations = match sample {
+        UsbSample::None => vec![],
+        UsbSample::Identified => vec![observe(
+            1,
+            SHARED_RUNTIME_ZHIXU_USB,
+            Some("GuliKit KK3 Pro"),
+            None,
+        )],
+        UsbSample::SharedId => vec![shared],
+        UsbSample::Conflicting => vec![observe(
+            3,
+            SHARED_UPDATE_BLUETOOTH_USB,
+            None,
+            Some("GuliKitPC05"),
+        )],
+        UsbSample::TwoDevices => vec![
+            observe(4, SHARED_UPDATE_MAIN_USB, None, Some("GuliKitPC05")),
+            shared,
+        ],
+    };
+    identify_gulikit_devices(&observations)
+}
+
 pub struct DemoDevice {
+    product: Product,
     profile: Profile,
     generation: u64,
-    versions: [&'static str; 2],
+    versions: [String; 2],
     selected: Option<(PathBuf, PackageInfo)>,
     attempt: Option<(PathBuf, PriorAttempt)>,
     wait: Box<dyn FnMut(Duration) + Send>,
@@ -55,9 +111,10 @@ impl DemoDevice {
     /// Supply a controlled wait for deterministic tests of transfer and cancellation.
     pub fn with_transfer_wait(wait: impl FnMut(Duration) + Send + 'static) -> Self {
         Self {
+            product: products::kk3_max(),
             profile: Profile::Normal,
             generation: 7,
-            versions: ["5.8", "5.06"],
+            versions: installed_versions(products::kk3_max(), Profile::Normal),
             selected: None,
             attempt: None,
             wait: Box::new(wait),
@@ -76,7 +133,62 @@ fn release(component: Component) -> &'static gulikit_core::package::Release {
         .find(|r| r.model == Model::Kk3Max && r.component == component)
         .expect("supported demo component")
 }
+
+const COMPONENTS: [Component; 2] = [Component::Main, Component::Bluetooth];
+
+/// Version offered by the simulated package. The KK3 Max uses its reviewed release;
+/// other products use the last `major.minor` in their catalog update notes.
+fn sample_target(product: Product, component: Component) -> String {
+    if products::is_hardware_verified(product) {
+        return release(component).version.into();
+    }
+    products::component_spec(product, component)
+        .into_iter()
+        .flat_map(|spec| {
+            spec.update_notes
+                .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        })
+        .map(|text| text.trim_matches('.'))
+        .rfind(|text| {
+            text.split_once('.').is_some_and(|(major, minor)| {
+                !minor.contains('.')
+                    && major.parse::<u16>().is_ok_and(|value| value > 0)
+                    && (component == Component::Main || minor.len() == 2)
+            })
+        })
+        .unwrap_or("1.10")
+        .into()
+}
+
+fn installed_versions(product: Product, profile: Profile) -> [String; 2] {
+    COMPONENTS.map(|component| {
+        let target = sample_target(product, component);
+        let (major, minor) = target.split_once('.').unwrap_or((&target, "0"));
+        let major: u16 = major.parse().unwrap_or(1);
+        let width = minor.len();
+        let minor: u16 = minor.parse().unwrap_or(0);
+        let (major, minor) = match profile {
+            Profile::Current => (major, minor),
+            Profile::Newer => (major + 1, 0),
+            _ if minor > 0 => (major, minor - 1),
+            _ => (major - 1, 9),
+        };
+        format!("{major}.{minor:0width$}")
+    })
+}
+
 impl DemoDevice {
+    /// Attach the simulated unit for `product`, discarding any other product's state.
+    fn attach(&mut self, product: Product) {
+        if self.product != product {
+            self.product = product;
+            self.selected = None;
+            self.attempt = None;
+            self.generation += 1;
+            self.versions = installed_versions(product, self.profile);
+        }
+    }
+
     fn target(&self, component: Component) -> NativeCandidate {
         NativeCandidate {
             ancestor: 42,
@@ -95,18 +207,20 @@ impl DemoDevice {
     }
     fn observe(&self, component: Component, confirmed: bool) -> Result<Inspection, String> {
         if !confirmed && !self.target(component).has_known_usb_ids(component) {
-            return Err("NS39 identity not confirmed. Writing refused.".into());
+            return Err("The simulated device did not confirm its model. Writing refused.".into());
         }
         match self.profile {
             Profile::IdentityFailure => {
-                return Err("NS39 identity not confirmed. Writing refused.".into());
+                return Err(
+                    "The simulated device did not confirm its model. Writing refused.".into(),
+                );
             }
             Profile::UnknownVersion => {
                 return Err("Unknown installed version. Writing refused.".into());
             }
             _ => {}
         }
-        let version = self.versions[index(component)];
+        let version = self.versions[index(component)].as_str();
         let (raw, decision) = match component {
             Component::Main => {
                 let raw = format!("www.gulikit.com\nversion {version}\n").into_bytes();
@@ -135,27 +249,39 @@ impl DemoDevice {
             qualified_bot_lun: (component == Component::Bluetooth).then_some(0),
             cleanup_errors: vec![],
             target: self.target(component),
-            identity_provenance: "simulated NS39",
+            identity_provenance: "simulated device",
         })
     }
     fn select(&mut self, component: Component, sample: SamplePackage) -> Result<Event, String> {
+        let verified = products::is_hardware_verified(self.product);
+        let version = sample_target(self.product, component);
         let release = release(component);
+        let archive = if verified {
+            release.archive.to_owned()
+        } else {
+            format!(
+                "Simulated_{}_V{version}.zip",
+                products::short_name(self.product).replace(' ', "_")
+            )
+        };
         let name = match sample {
             SamplePackage::WrongModel | SamplePackage::WrongComponent => {
                 self.selected = None;
-                return Err("Package does not match this controller component.".into());
+                return Err("This package is for a different model or component.".into());
             }
             SamplePackage::LongFilename => format!(
-                "GuliKit_KK3_MAX_NS39_official_firmware_backup_downloaded_2026-10-17_{}",
-                release.archive
+                "GuliKit_{}_official_firmware_backup_downloaded_from_the_vendor_website_2026-10-17_{archive}",
+                products::short_name(self.product).replace(' ', "_")
             ),
-            SamplePackage::Matching => release.archive.into(),
+            SamplePackage::Matching => archive,
         };
         let path = PathBuf::from(name);
+        // The package type only models the KK3 Max; the simulator never leaves memory,
+        // and the native backend refuses every other product before reading a package.
         let info = PackageInfo {
             model: Model::Kk3Max,
             component,
-            version: release.version.into(),
+            version,
             payload_size: if component == Component::Main {
                 51_500
             } else {
@@ -187,7 +313,7 @@ impl DemoDevice {
             .selected
             .as_ref()
             .ok_or("Select a simulated package first")?;
-        let installed = self.versions[index(component)];
+        let installed = self.versions[index(component)].as_str();
         if package
             .decision_for_installed(installed, policy)
             .map_err(|error| error.to_string())?
@@ -203,10 +329,10 @@ impl DemoDevice {
             emit,
         );
         if transfer.outcome == Outcome::TransferCompletedAwaitingVerification {
-            self.versions[index(component)] = match self.profile {
-                Profile::VerificationFailure => self.versions[index(component)],
-                _ => release(component).version,
-            };
+            match self.profile {
+                Profile::VerificationFailure => {}
+                _ => self.versions[index(component)] = sample_target(self.product, component),
+            }
         }
         let result = Attempt {
             event: "attempt_result",
@@ -326,24 +452,40 @@ impl Device for DemoDevice {
         }
         match work {
             Work::Inspect {
+                product,
                 component,
                 confirmed,
-            } => self.observe(component, confirmed).map(Event::Inspected),
-            Work::ChoosePackage(component) => self.select(component, SamplePackage::Matching),
-            Work::ChooseSample { component, sample } => self.select(component, sample),
-            Work::ConfigureDemo(profile) => {
+            } => {
+                self.attach(product);
+                self.observe(component, confirmed).map(Event::Inspected)
+            }
+            Work::ChoosePackage { product, component } => {
+                self.attach(product);
+                self.select(component, SamplePackage::Matching)
+            }
+            Work::ChooseSample {
+                product,
+                component,
+                sample,
+            } => {
+                self.attach(product);
+                self.select(component, sample)
+            }
+            Work::ConfigureDemo {
+                product,
+                component,
+                profile,
+            } => {
+                self.product = product;
                 self.profile = profile;
                 self.selected = None;
                 self.attempt = None;
                 self.generation += 1;
-                self.versions = match profile {
-                    Profile::Current => ["5.9", "5.07"],
-                    Profile::Newer => ["6.0", "6.00"],
-                    _ => ["5.8", "5.06"],
-                };
-                self.observe(Component::Main, true).map(Event::Inspected)
+                self.versions = installed_versions(product, profile);
+                self.observe(component, true).map(Event::Inspected)
             }
             Work::Update {
+                product,
                 path,
                 component,
                 attachment,
@@ -351,9 +493,13 @@ impl Device for DemoDevice {
                 expected_package,
                 policy,
             } => {
-                if self.selected.as_ref().is_none_or(|(selected, info)| {
-                    selected != &path || info.component != component || *info != expected_package
-                }) {
+                if self.product != product
+                    || self.selected.as_ref().is_none_or(|(selected, info)| {
+                        selected != &path
+                            || info.component != component
+                            || *info != expected_package
+                    })
+                {
                     return Err("Simulated package changed since selection.".into());
                 }
                 self.transfer(component, attachment, confirmed, policy, cancelled, emit)
@@ -364,6 +510,9 @@ impl Device for DemoDevice {
                 same_controller,
                 expected_receipt,
             } => self.verify(attempt, confirmed, same_controller, &expected_receipt),
+            Work::OpenAttempt if !products::is_hardware_verified(self.product) => {
+                Err("Simulated records can be reopened for the KK3 Max only.".into())
+            }
             Work::OpenAttempt => {
                 let (path, result) = self
                     .attempt
@@ -389,6 +538,40 @@ impl Device for DemoDevice {
 mod tests {
     use super::*;
     use crate::live::LiveApp;
+
+    #[test]
+    fn every_catalog_component_completes_the_simulated_update() {
+        use crate::Page;
+        for product in gulikit_core::identity::DeviceCatalog::shared().entries() {
+            for spec in product.components {
+                let component = products::component_slot(&spec.component);
+                let label = format!("{} {component}", product.id);
+                let mut device = DemoDevice::with_transfer_wait(|_| {});
+                let mut app = LiveApp::for_product(product);
+                let cancelled = AtomicBool::new(false);
+                app.select_component(component);
+                let mut step = |app: &mut LiveApp, work: Option<Work>| {
+                    let work = work.unwrap_or_else(|| panic!("{label}: no work"));
+                    let event = device
+                        .run(work, &cancelled, &mut |event| app.accept(event))
+                        .unwrap_or_else(|error| panic!("{label}: {error}"));
+                    app.accept(event);
+                };
+                let work = app.connect();
+                step(&mut app, work);
+                let work = app.choose_package();
+                step(&mut app, work);
+                assert!(app.can_update(), "{label}");
+                let work = app.start();
+                step(&mut app, work);
+                assert_eq!(app.view().page, Page::Restart, "{label}");
+                let work = app.primary();
+                step(&mut app, work);
+                assert_eq!(app.view().page, Page::Verified, "{label}");
+                assert_eq!(app.view().product, product);
+            }
+        }
+    }
 
     #[test]
     fn changed_receipt_is_rejected_before_simulated_reconnection() {

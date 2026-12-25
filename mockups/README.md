@@ -17,4 +17,5 @@ With Node.js installed, run the callback tests from the repository root:
 node --test mockups/app.test.cjs
 ```
 
-The preview and Slint app share the button SVGs in `icons/`.
+The preview uses the button SVGs in `icons/`. The Slint app has its own copies in
+`crates/ui/ui/assets/`.

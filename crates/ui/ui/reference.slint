@@ -1,0 +1,130 @@
+// Read-only views: device guide and release notes.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ActionButton, Body, Field, Heading, Notice, Segment, StepList, Title, Tone } from "controls.slint";
+import { ProductView, ReleaseNote } from "model.slint";
+
+component Fact inherits VerticalLayout {
+    in property <string> name;
+    in property <string> value;
+    /// Explicit so wrapped values reserve their full height.
+    in property <length> available-width;
+    spacing: 1px;
+    Text { text: root.name; font-size: Theme.small; color: Theme.muted; }
+    Body { text: root.value; color: Theme.ink; width: root.available-width; }
+}
+
+export component GuideView inherits Rectangle {
+    in property <ProductView> product;
+    property <length> inner: root.width - 2 * Theme.margin;
+    // Side by side only where both step lists stay readable.
+    property <bool> split: root.product.components.length > 1 && root.width >= 700px;
+    property <length> column: root.split ? (root.inner - 24px) / 2 : root.inner;
+    ScrollView {
+        content-width: self.width;
+        horizontal-scrollbar-policy: always-off;
+        VerticalLayout {
+            padding-left: Theme.margin;
+            padding-right: Theme.margin;
+            padding-top: 14px;
+            padding-bottom: 28px;
+            spacing: 18px;
+            alignment: start;
+            Title { text: "Device guide"; }
+            if root.product.remarks != "": Notice { text: root.product.remarks; available-width: root.inner; }
+            GridLayout {
+                spacing: 24px;
+                for part[index] in root.product.components: VerticalLayout {
+                    row: root.split ? 0 : index;
+                    col: root.split ? index : 0;
+                    width: root.column;
+                    spacing: 10px;
+                    alignment: start;
+                    Heading { text: part.title; }
+                    StepList { steps: part.steps; available-width: root.column; }
+                    Fact { name: "Update drive"; value: part.volume == "" ? "No drive appears" : part.volume; available-width: root.column; }
+                    if part.notes != "": Fact { name: "Vendor notes"; value: part.notes; available-width: root.column; }
+                }
+            }
+            VerticalLayout {
+                spacing: 8px;
+                Heading { text: "USB identification"; }
+                Body { text: root.product.usb-status; width: root.inner; }
+                if root.product.usb.length == 0: Body { text: "No USB IDs are documented for this product."; }
+                for pattern in root.product.usb: HorizontalLayout {
+                    spacing: 12px;
+                    Text { text: pattern.id; width: 76px; font-size: Theme.body; font-weight: 600; color: Theme.ink; }
+                    Text { text: pattern.mode; width: 120px; font-size: Theme.body; color: Theme.ink; wrap: word-wrap; }
+                    Body { text: pattern.note; width: root.inner - 220px; }
+                }
+            }
+        }
+    }
+}
+
+export component NotesView inherits Rectangle {
+    in-out property <string> from;
+    in-out property <string> to;
+    in property <bool> bluetooth;
+    in property <string> summary;
+    in property <string> coverage;
+    in property <string> error;
+    in property <[ReleaseNote]> releases;
+    callback compare();
+    callback select-component(bool);
+    property <length> inner: root.width - 2 * Theme.margin;
+
+    VerticalLayout {
+        padding-top: 14px;
+        spacing: 14px;
+        HorizontalLayout {
+            padding-left: Theme.margin;
+            padding-right: Theme.margin;
+            spacing: 6px;
+            vertical-stretch: 0;
+            Segment { text: "Main"; label: "Main release notes"; selected: !root.bluetooth; clicked => { root.select-component(false); } }
+            Segment { text: "Bluetooth"; label: "Bluetooth release notes"; selected: root.bluetooth; clicked => { root.select-component(true); } }
+            Rectangle { horizontal-stretch: 1; }
+            Body { text: "From"; vertical-alignment: center; horizontal-stretch: 0; }
+            Field { label: "From version"; text <=> root.from; width: 64px; accepted => { root.compare(); } }
+            Body { text: "to"; vertical-alignment: center; horizontal-stretch: 0; }
+            Field { label: "To version"; text <=> root.to; width: 64px; accepted => { root.compare(); } }
+            ActionButton { text: "Compare"; label: "Compare versions"; clicked => { root.compare(); } }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                alignment: start;
+                padding-left: Theme.margin;
+                padding-right: Theme.margin;
+                padding-bottom: 28px;
+                spacing: 20px;
+                if root.error != "": Notice { tone: warning; text: root.error; available-width: root.inner; }
+                if root.error == "": VerticalLayout {
+                    spacing: 4px;
+                    Title { text: root.summary; font-size: 22px; width: root.inner; }
+                    Body { text: root.coverage; width: root.inner; }
+                }
+                for release in root.releases: VerticalLayout {
+                    spacing: 4px;
+                    Heading { text: release.heading; }
+                    TextInput {
+                        text: release.changes;
+                        width: root.inner;
+                        accessible-label: release.heading + " changes";
+                        read-only: true;
+                        single-line: false;
+                        wrap: word-wrap;
+                        font-size: 14px;
+                        color: Theme.ink;
+                        selection-background-color: Theme.accent;
+                        selection-foreground-color: Theme.surface;
+                    }
+                    Body { text: release.source; font-size: Theme.small; wrap: char-wrap; width: root.inner; }
+                }
+            }
+        }
+    }
+}

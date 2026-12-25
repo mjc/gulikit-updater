@@ -14,7 +14,13 @@ discovery, least-privilege `udev` rules (`contrib/linux/70-gulikit-updater.rules
 and Windows PnP/SCSI pass-through contracts are implemented, while native
 Linux/Windows update execution remains disabled pending hardware verification.
 
-The GUI selects KK3 Max main and Bluetooth packages from the firmware archive.
+**Change device** lists all 22 products in the device catalog, and each opens in
+the same updater. The KK3 Max is marked **Hardware verified**; every other model
+is marked **Untested** and flashed at your own risk. The native backend has a
+protocol and package parser for the KK3 Max only. For other models it refuses to
+inspect, open a local ZIP or flash, and says so in the updater. Their archived
+firmware can still be downloaded and checked.
+
 The CLI's compiled catalog contains Main 5.9 and Bluetooth 3.23, 3.24 and 5.07.
 Bluetooth 3.23 → 3.24 → 3.23 has been verified on hardware;
 an eligible Main update through this CLI still needs hardware acceptance.
@@ -35,12 +41,17 @@ firmware ZIP, and updates that component. Operation records are saved under
 transfer stays pending until a fresh post-restart readback on a new USB
 attachment confirms the target version.
 
+**Found on USB**, below the device, shows what read-only USB identification found
+on macOS and Linux. Many models share USB IDs, so a shared ID opens a list of
+possible models instead of naming one. Automatic inspection runs only while the
+KK3 Max is open.
+
 The inline firmware picker loads the repository's `firmware` branch, selects the
-latest archived KK3 Max release for the active component, and downloads complete
-original ZIPs into the application's cache as you choose them. Release notes,
-source links, and measured hashes appear beside the selection. A cached index
-and previously verified ZIPs remain usable offline; **Refresh** checks for newly
-archived releases.
+latest archived release for the active product and component, and downloads complete
+original ZIPs into the application's cache as you choose them. Release notes
+appear below the selection, and **Details** shows the payload hash and archive
+revision. A cached index and previously verified ZIPs remain usable offline;
+**Refresh list** checks for newly archived releases.
 
 The selected KK3 Max record pins the archive revision, ZIP, member, and payload
 hashes, target version, and parser. The app rechecks the file before transfer.
@@ -56,7 +67,8 @@ Bluetooth USB capture will move to the on-demand `SMAppService` helper. Native
 GUI updates still need hardware acceptance.
 
 Add `-- --demo` to use an in-memory device through the same UI callbacks and
-worker, without USB, files or dialogs:
+worker, without USB, files or dialogs. The demo can simulate an update for every
+product:
 
 ```sh
 cargo run -p gulikit-ui --bin gulikit-ui -- --demo
@@ -74,7 +86,7 @@ cargo run --bin gulikit-updater -- --help
 
 ## Compare firmware changes
 
-Open **Changelog** in the desktop app, choose Main or Bluetooth, and enter the
+Open **Release notes** for the KK3 Max in the desktop app, choose Main or Bluetooth, and enter the
 **From version** and **To version** (when a controller and target firmware are
 loaded, those fields pre-fill automatically). This also works before connecting
 a controller. The same comparison is available in the CLI:

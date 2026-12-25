@@ -1,0 +1,40 @@
+// One green hue throughout: a saturated stage that shows the device and a near-black
+// workspace beside it. Accent marks the next action and progress. Amber and red are
+// for warnings only.
+import "fonts/Rubik-Regular.ttf";
+import "fonts/Rubik-Medium.ttf";
+import "fonts/Rubik-SemiBold.ttf";
+
+export global Theme {
+    out property <color> stage: #0b5a3e;
+    out property <color> stage-hold: #7a1524;
+    // Overlays, so they work on both stage colours.
+    out property <color> stage-raised: #ffffff17;
+    out property <color> stage-sunken: #00000047;
+    out property <color> stage-hover: #ffffff2b;
+    out property <color> stage-text: #ffffff;
+    out property <color> stage-soft: #c9e3d6;
+    out property <color> live: #6cf0b4;
+
+    out property <color> surface: #0a1510;
+    out property <color> sunken: #122119;
+    out property <color> line: #21352b;
+    /// Borders of controls that need 3:1 against the surface.
+    out property <color> outline: #688275;
+    out property <color> ink: #f0f7f3;
+    out property <color> muted: #a5baaf;
+    out property <color> accent: #4fdc9c;
+    out property <color> accent-strong: #8cf0c1;
+    out property <color> accent-soft: #15402d;
+
+    out property <color> caution: #ffd47a;
+    out property <color> caution-soft: #33290f;
+    out property <color> hold: #ffc2c8;
+    out property <color> hold-soft: #46101a;
+
+    out property <length> small: 12px;
+    out property <length> body: 13px;
+    out property <length> title: 28px;
+    out property <length> margin: 32px;
+    out property <length> radius: 8px;
+}

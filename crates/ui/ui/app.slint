@@ -1,681 +1,225 @@
-import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ActionButton, TabButton } from "controls.slint";
+import { AttachedRow, AttachedView, Category, ComponentGuide, ComponentRow, Evidence, Page, Panel, ProductRow, ProductView, ReleaseNote, Step, StepIcon, Tab, UsbPattern, ViewState } from "model.slint";
+import { Stage } from "stage.slint";
+import { UpdaterView } from "updater.slint";
+import { DeviceView, PickerView } from "picker.slint";
+import { GuideView, NotesView } from "reference.slint";
+import { DemoView, LogView } from "panels.slint";
+
 export { Palette } from "std-widgets.slint";
-
-export enum Page { connect, ready, writing, restart, verified, failed }
-
-export struct ViewState {
-    page: Page,
-    bluetooth: bool,
-    component-name: string,
-    main-version: string,
-    bt-version: string,
-    installed: string,
-    target: string,
-    filename: string,
-    payload: string,
-    digest: string,
-    progress: float,
-    transfer-label: string,
-    can-update: bool,
-    is-downgrade: bool,
-    can-allow-downgrade: bool,
-    is-reinstall: bool,
-    can-reinstall: bool,
-    can-choose-package: bool,
-    can-open-attempt: bool,
-    can-switch-component: bool,
-    can-troubleshoot: bool,
-    can-dismiss-verification: bool,
-    busy: bool,
-    connected: bool,
-    identity-known: bool,
-    warning: bool,
-    notice: string,
-    status: string,
-    error: string,
-    log: string,
-    archive-status: string,
-    archive-revision: string,
-    archive-releases: [string],
-    archive-selected: int,
-    archive-version: string,
-    archive-filename: string,
-    archive-details: string,
-    archive-changelog: string,
-    archive-busy: bool,
-    archive-refreshing: bool,
-    archive-can-refresh: bool,
-    archive-can-download: bool,
-}
-
-component Label inherits Text { font-size: 13px; color: #64715f; wrap: word-wrap; }
-
-component ActionButton inherits FocusScope {
-    in property <string> text;
-    in property <string> detail;
-    in property <bool> primary: false;
-    in property <bool> quiet: false;
-    in property <bool> selected: false;
-    callback clicked();
-    height: root.detail == "" ? 38px : 62px;
-    min-width: root.detail == "" ? label.preferred-width + 32px : 180px;
-    horizontal-stretch: 0;
-    accessible-role: button;
-    accessible-label: root.text + (root.detail == "" ? "" : ", " + root.detail);
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.clicked(); } }
-    key-pressed(event) => {
-        if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
-        return reject;
-    }
-    Rectangle {
-        border-radius: 6px;
-        background: !root.enabled ? #e4e8de : root.primary ? (touch.has-hover ? #24543d : #2e6047) : root.selected ? #fffefa : root.quiet ? (touch.has-hover ? #e6ecdf : transparent) : #f5f8ee;
-        border-width: root.has-focus ? 2px : root.selected || !root.quiet ? 1px : 0px;
-        border-color: root.has-focus ? #507c45 : root.primary ? #2e6047 : #cfdac7;
-    }
-    VerticalLayout {
-        padding-left: 14px; padding-right: 14px; padding-top: 8px; padding-bottom: 8px; spacing: 4px;
-        label := Text {
-            text: root.text;
-            color: !root.enabled ? #798472 : root.primary ? white : #334d32;
-            font-size: 13px; font-weight: 600;
-            vertical-alignment: center;
-            horizontal-alignment: root.detail == "" ? center : left;
-        }
-        if root.detail != "": Label { text: root.detail; font-size: 12px; }
-    }
-    touch := TouchArea { enabled: root.enabled; clicked => { root.focus(); root.clicked(); } }
-}
-
-component Notice inherits Rectangle {
-    in property <string> text;
-    in property <bool> warning;
-    background: root.warning ? #f4ebdc : #edf2e6;
-    border-radius: 6px;
-    min-height: 38px;
-    HorizontalLayout {
-        padding: 10px; spacing: 10px;
-        Text { text: root.warning ? "!" : "ⓘ"; color: root.warning ? #875c22 : #5e7449; font-size: 15px; horizontal-stretch: 0; vertical-alignment: center; }
-        Label { text: root.text; color: root.warning ? #7f5b26 : #4d623d; vertical-alignment: center; }
-    }
-}
-
-component ModeKeys inherits HorizontalLayout {
-    in property <bool> bluetooth;
-    spacing: 6px; alignment: start;
-    Label { text: "Hold"; vertical-alignment: center; horizontal-stretch: 0; }
-    Image {
-        source: root.bluetooth ? @image-url("../../../mockups/icons/gear.svg") : @image-url("../../../mockups/icons/aps.svg");
-        width: 22px; height: 22px; image-fit: contain;
-        accessible-label: root.bluetooth ? "Gear / Set button" : "APS button (overlapping squares)";
-    }
-    Text { text: root.bluetooth ? "Gear" : "APG"; color: #405538; font-size: 13px; font-weight: 600; vertical-alignment: center; }
-    Label { text: "and press"; vertical-alignment: center; horizontal-stretch: 0; }
-    Image {
-        source: @image-url("../../../mockups/icons/a.svg"); width: 22px; height: 22px; image-fit: contain;
-        accessible-label: "A button (rightmost in default Switch layout)";
-    }
-    Label { text: "(rightmost button)."; vertical-alignment: center; horizontal-stretch: 0; }
-}
+export { AttachedRow, AttachedView, Category, ComponentGuide, ComponentRow, Evidence, Page, Panel, ProductRow, ProductView, ReleaseNote, Step, StepIcon, Tab, UsbPattern, ViewState }
 
 export component AppWindow inherits Window {
+    title: root.demo-mode ? "GuliKit Updater (demo)" : "GuliKit Updater";
+    preferred-width: 1080px;
+    preferred-height: 720px;
+    min-width: 880px;
+    min-height: 640px;
+    background: Theme.surface;
+    default-font-family: "Rubik";
+    default-font-size: 13px;
+
     in property <bool> demo-mode: false;
+    in property <ViewState> state;
+    in-out property <Panel> panel: Panel.product;
+    in-out property <Tab> tab: Tab.update;
+
+    // Updater
     in-out property <bool> allow-downgrade: false;
     in property <bool> primary-enabled: false;
     in property <string> primary-label;
-    title: root.demo-mode ? "GuliKit updater · Demo" : "GuliKit updater";
-    preferred-width: 980px; preferred-height: 620px;
-    min-width: 760px; min-height: 580px;
-    background: #fbfcf8;
-    default-font-size: 14px;
-    in property <ViewState> state;
-
+    in-out property <bool> details-open: false;
+    in-out property <int> archive-selected-index: root.state.archive-selected;
     callback select-component(bool);
-    callback select-package(int);
     callback primary-action();
     callback reinstall-action();
-    callback scenario-selected(int);
+    callback inspect-controller();
     callback dismiss-verification();
     callback set-allow-downgrade(bool);
     callback choose-file();
-    callback inspect-controller();
     callback open-attempt();
     callback cancel-operation();
     callback archive-refresh();
     callback archive-select(string);
     callback archive-download();
+
+    // Products and connected devices
+    in property <ProductView> product;
+    in property <[ProductRow]> products;
+    in property <int> product-filter;
+    in property <[AttachedRow]> attached;
+    in property <string> attached-message;
+    in property <AttachedView> opened-device;
+    in property <bool> scanning;
+    in property <bool> can-scan;
+    callback select-product(string);
+    callback select-filter(int);
+    callback search-products(string);
+    callback select-attached(string);
+    callback scan-usb();
+
+    // Release notes
+    in-out property <string> changelog-from;
+    in-out property <string> changelog-to;
+    in property <bool> changelog-bluetooth;
+    in property <string> changelog-summary;
+    in property <string> changelog-coverage;
+    in property <[ReleaseNote]> changelog-releases;
+    in property <string> changelog-error;
     callback open-changelog();
     callback compare-changelog();
     callback select-changelog-component(bool);
 
-    in-out property <string> changelog-from;
-    in-out property <string> changelog-to;
-    in property <bool> changelog-bluetooth;
-    in property <string> changelog-result;
-    in property <string> changelog-error;
-    in-out property <bool> details-open: false;
-    in-out property <bool> log-open: false;
-    in-out property <int> archive-selected-index: root.state.archive-selected;
+    // Demo
+    callback select-package(int);
+    callback scenario-selected(int);
+    callback usb-selected(int);
 
-    property <length> sidebar-width: 264px;
-    property <string> screen-title:
-        root.state.page == Page.connect ? "Connect KK3 Max" :
-        root.state.page == Page.ready ? root.state.component-name :
-        root.state.page == Page.writing ? "Updating firmware…" :
-        root.state.page == Page.restart ? "Restart controller" :
-        root.state.page == Page.verified ? "Update verified" :
-        "Update stopped";
-    forward-focus: primary;
-
+    property <bool> held: root.state.page == Page.failed;
     changed state => { root.archive-selected-index = root.state.archive-selected; }
 
-    VerticalLayout {
-        spacing: 0px;
+    function show(tab: Tab) {
+        root.panel = Panel.product;
+        root.tab = tab;
+    }
 
-        // Top bar
-        Rectangle {
-            height: 56px; background: #fffefa;
-            HorizontalLayout {
-                padding-left: 20px; padding-right: 16px; spacing: 10px;
-                VerticalLayout {
-                    alignment: center; horizontal-stretch: 0;
-                    Rectangle {
-                        width: 30px; height: 30px; border-radius: 8px; background: #2c4a36;
-                        Text { text: "g·"; color: #eef3de; font-size: 24px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
-                    }
-                }
-                Text { text: "GuliKit updater"; color: #24382f; font-size: 15px; font-weight: 600; vertical-alignment: center; }
-                Rectangle { horizontal-stretch: 1; background: transparent; }
-                VerticalLayout {
-                    alignment: center; horizontal-stretch: 0;
-                    Rectangle {
-                        width: 52px; height: 22px; border-radius: 4px; background: #e8eddf;
-                        Text { text: root.demo-mode ? "DEMO" : "NS39"; color: #526840; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center; horizontal-stretch: 0;
-                    ActionButton { text: "Changelog"; quiet: true; enabled: !root.state.busy; clicked => { root.open-changelog(); changelog.show(); } }
-                }
-                VerticalLayout {
-                    alignment: center; horizontal-stretch: 0;
-                    ActionButton { text: "?"; min-width: 34px; quiet: true; accessible-label: "Connection help"; enabled: root.state.can-troubleshoot; clicked => { help.show(); } }
-                }
-            }
+    HorizontalLayout {
+        Stage {
+            state: root.state;
+            product: root.product;
+            demo-mode: root.demo-mode;
+            attached: root.attached;
+            attached-message: root.attached-message;
+            scanning: root.scanning;
+            can-scan: root.can-scan;
+            change-device => { root.panel = Panel.picker; }
+            select-component(bluetooth) => { root.show(Tab.update); root.select-component(bluetooth); }
+            select-attached(key) => { root.select-attached(key); }
+            scan => { root.scan-usb(); }
         }
-        Rectangle { height: 1px; background: #dfe5d9; }
-
-        // Body
-        HorizontalLayout {
-            spacing: 0px;
-
-            // Sidebar
-            Rectangle {
-                width: root.sidebar-width; background: #f0f3eb;
-                VerticalLayout {
-                    padding: 20px; spacing: 10px;
-                    HorizontalLayout {
-                        Label {
-                            text: root.state.page == Page.failed ? "RECOVERY HOLD" : root.state.connected ? "CONNECTED" : root.state.page == Page.writing ? "UPDATING" : root.state.page == Page.restart ? "RESTARTING" : "CONTROLLER";
-                            font-size: 10px;
-                        }
-                        Rectangle {
-                            width: 7px; height: 7px; vertical-stretch: 0; border-radius: 4px;
-                            background: root.state.connected ? #5a824c : (root.state.page == Page.writing || root.state.page == Page.restart || root.state.page == Page.failed) ? #b9812e : #99a48f;
-                        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                vertical-stretch: 0;
+                height: 56px;
+                padding-left: Theme.margin;
+                padding-right: 20px;
+                padding-top: 12px;
+                padding-bottom: 10px;
+                spacing: 20px;
+                TabButton {
+                    text: "Update";
+                    selected: root.panel == Panel.product && root.tab == Tab.update;
+                    clicked => { root.show(Tab.update); }
+                }
+                TabButton {
+                    text: "Device guide";
+                    selected: root.panel == Panel.product && root.tab == Tab.guide;
+                    enabled: root.state.can-troubleshoot;
+                    clicked => { root.show(Tab.guide); }
+                }
+                if root.product.has-notes: TabButton {
+                    text: "Release notes";
+                    selected: root.panel == Panel.product && root.tab == Tab.notes;
+                    enabled: !root.state.busy;
+                    clicked => { root.open-changelog(); root.show(Tab.notes); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 2px;
+                    if root.demo-mode: ActionButton {
+                        text: "Demo controls";
+                        quiet: true;
+                        height: 34px;
+                        selected: root.panel == Panel.demo;
+                        enabled: !root.state.busy;
+                        clicked => { root.panel = root.panel == Panel.demo ? Panel.product : Panel.demo; }
                     }
-                    Image {
-                        source: 1px > 2phx ? @image-url("assets/controller.svg") : @image-url("assets/controller@2x.png");
-                        height: 118px; image-fit: contain;
-                        opacity: root.state.connected || root.state.page == Page.writing ? 1 : 0.45;
-                        accessible-label: "KK3 Max controller illustration";
-                    }
-                    Text { text: "KK3 Max"; color: #293e2d; font-size: 23px; font-weight: 600; horizontal-alignment: center; }
-                    Label { text: "GuliKit · NS39"; horizontal-alignment: center; }
-                    Label {
-                        text: root.state.page == Page.writing ? "Writing firmware…" :
-                              root.state.page == Page.restart ? "Waiting for restart" :
-                              root.state.page == Page.verified ? "Update verified" :
-                              root.state.page == Page.failed ? "Recovery hold" :
-                              root.state.connected ? (root.state.bluetooth ? "Connected · Bluetooth mode" : "Connected · Main mode") :
-                              "Not connected";
-                        horizontal-alignment: center;
-                        color: root.state.connected ? #416c37 : #64715f;
-                    }
-                    Rectangle { min-height: 8px; vertical-stretch: 1; background: transparent; }
-                    ActionButton {
-                        text: "Main firmware";
-                        detail: root.state.main-version;
-                        selected: !root.state.bluetooth;
-                        quiet: root.state.bluetooth;
-                        enabled: root.state.can-switch-component;
-                        horizontal-stretch: 1;
-                        clicked => { root.select-component(false); }
+                    if !root.demo-mode && !root.held: ActionButton {
+                        text: "Open record…";
+                        quiet: true;
+                        height: 34px;
+                        enabled: root.state.can-open-attempt;
+                        clicked => { root.open-attempt(); }
                     }
                     ActionButton {
-                        text: "Bluetooth firmware";
-                        detail: root.state.bt-version;
-                        selected: root.state.bluetooth;
-                        quiet: !root.state.bluetooth;
-                        enabled: root.state.can-switch-component;
-                        horizontal-stretch: 1;
-                        clicked => { root.select-component(true); }
+                        text: "Activity log";
+                        quiet: true;
+                        height: 34px;
+                        selected: root.panel == Panel.log;
+                        clicked => { root.panel = root.panel == Panel.log ? Panel.product : Panel.log; }
                     }
                 }
             }
-            Rectangle { width: 1px; background: #dfe5d9; }
 
-            // Main workspace
-            Rectangle {
-                background: #fbfcf8;
-                VerticalLayout {
-                    padding: 24px; spacing: 14px;
-
-                    // Header row
-                    HorizontalLayout {
-                        spacing: 12px; vertical-stretch: 0;
-                        Text {
-                            text: root.screen-title;
-                            font-size: 24px; font-weight: 600; color: #24382f;
-                            wrap: word-wrap; vertical-alignment: center;
-                            accessible-role: text; accessible-live-region: polite;
-                        }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
-                        if !root.demo-mode && root.state.page == Page.ready: ActionButton {
-                            text: root.state.archive-refreshing ? "Refreshing…" : "Refresh archive";
-                            quiet: true;
-                            enabled: root.state.archive-can-refresh;
-                            clicked => { root.archive-refresh(); }
-                        }
-                    }
-
-                    // Page 1: Disconnected
-                    if root.state.page == Page.connect: VerticalLayout {
-                        spacing: 14px; alignment: start; vertical-stretch: 1;
-                        Rectangle {
-                            background: #fffefa; border-width: 1px; border-color: #d9e1d3; border-radius: 8px;
-                            VerticalLayout {
-                                padding: 18px; spacing: 12px;
-                                Text {
-                                    text: root.state.bluetooth ? "Enter Bluetooth update mode" : "Enter Main update mode";
-                                    color: #293e2d; font-size: 15px; font-weight: 600;
-                                }
-                                Label { text: "1. Turn the controller off and connect it with USB-C."; }
-                                HorizontalLayout {
-                                    spacing: 6px; alignment: start;
-                                    Label { text: "2."; vertical-alignment: center; horizontal-stretch: 0; }
-                                    ModeKeys { bluetooth: root.state.bluetooth; }
-                                }
-                                Label { text: "3. Keep USB connected — the updater detects it automatically."; }
-                                Label { text: "Switching modes: hold Mode to power off, turn on normally once, then power off again."; font-size: 12px; }
-                            }
-                        }
-                        if root.state.filename != "No firmware selected": Rectangle {
-                            background: #f4f7ef; border-width: 1px; border-color: #dce4d4; border-radius: 6px;
-                            HorizontalLayout {
-                                padding: 10px; spacing: 8px;
-                                Label { text: "Selected local file: " + root.state.filename; font-size: 12px; }
-                            }
-                        }
-                        if root.state.notice != "": Notice { text: root.state.notice; warning: root.state.warning; }
-                    }
-
-                    // Page 2: Connected & Ready (only reachable with a verified controller)
-                    if root.state.page == Page.ready: VerticalLayout {
-                        spacing: 12px; alignment: start; vertical-stretch: 1;
-                        Rectangle {
-                            background: #fffefa; border-width: 1px; border-color: #d9e1d3; border-radius: 8px;
-                            VerticalLayout {
-                                spacing: 0px;
-                                HorizontalLayout {
-                                    padding: 16px; spacing: 16px;
-                                    VerticalLayout {
-                                        spacing: 4px; horizontal-stretch: 0; min-width: 96px;
-                                        Label { text: "INSTALLED"; font-size: 10px; }
-                                        Text { text: root.state.installed; color: #293e2d; font-size: 28px; font-weight: 600; }
-                                    }
-                                    Text { text: "→"; color: #8d9b80; font-size: 22px; horizontal-stretch: 0; vertical-alignment: center; }
-                                    VerticalLayout {
-                                        spacing: 5px; horizontal-stretch: 1;
-                                        Label { text: "TARGET FIRMWARE"; font-size: 10px; }
-                                        if !root.demo-mode && root.state.archive-releases.length > 0: ComboBox {
-                                            model: root.state.archive-releases;
-                                            current-index <=> root.archive-selected-index;
-                                            enabled: root.state.can-choose-package;
-                                            min-width: 0px;
-                                            horizontal-stretch: 1;
-                                            accessible-label: "Target firmware version";
-                                            selected(value) => { root.archive-select(value); }
-                                        }
-                                        if root.demo-mode || root.state.archive-releases.length == 0: Text {
-                                            text: root.state.target;
-                                            color: #416c37; font-size: 28px; font-weight: 600;
-                                        }
-                                    }
-                                }
-                                Rectangle { height: 1px; background: #e0e6d9; }
-                                VerticalLayout {
-                                    padding: 12px; spacing: 6px;
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        Label {
-                                            text: root.state.archive-busy ? "Downloading and verifying archive…" :
-                                                  root.state.payload != "" ? (root.state.filename + " · " + root.state.payload) :
-                                                  root.state.filename;
-                                            font-size: 12px; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; vertical-alignment: center;
-                                        }
-                                        ActionButton {
-                                            text: "Local ZIP…";
-                                            quiet: true;
-                                            enabled: root.state.can-choose-package;
-                                            clicked => { if root.demo-mode { files.show(); } else { root.choose-file(); } }
-                                        }
-                                        ActionButton {
-                                            text: (root.details-open ? "▾ " : "▸ ") + "Details";
-                                            quiet: true;
-                                            clicked => { root.details-open = !root.details-open; }
-                                        }
-                                    }
-                                    if !root.demo-mode && !root.state.archive-busy && root.state.archive-changelog != "": Label {
-                                        text: root.state.archive-changelog;
-                                        font-size: 12px;
-                                    }
-                                    if root.details-open: Label {
-                                        text: (root.demo-mode ? "Sample package · not read from disk" : "Reviewed release · SHA-256 verified")
-                                            + (root.state.digest != "" ? ("\nSHA-256: " + root.state.digest) : "")
-                                            + (!root.demo-mode && root.state.archive-revision != "" ? ("\nArchive revision: " + root.state.archive-revision) : "");
-                                        font-size: 11px; wrap: char-wrap;
-                                    }
-                                }
-                            }
-                        }
-                        if root.state.notice != "": Notice { text: root.state.notice; warning: root.state.warning; }
-                        if root.state.can-allow-downgrade: ActionButton {
-                            text: (root.allow-downgrade ? "☑ " : "☐ ") + "Allow downgrade to " + root.state.target;
-                            accessible-label: "Allow downgrade to selected firmware";
-                            accessible-role: checkbox; accessible-checked: root.allow-downgrade;
-                            enabled: !root.state.busy;
-                            clicked => {
-                                root.allow-downgrade = !root.allow-downgrade;
-                                root.set-allow-downgrade(root.allow-downgrade);
-                            }
-                        }
-                    }
-
-                    // Page 3: Writing
-                    if root.state.page == Page.writing: VerticalLayout {
-                        spacing: 16px; alignment: start; vertical-stretch: 1;
-                        Rectangle {
-                            background: #fffefa; border-width: 1px; border-color: #d9e1d3; border-radius: 8px;
-                            VerticalLayout {
-                                padding: 22px; spacing: 14px;
-                                HorizontalLayout {
-                                    Text { text: root.state.component-name + " " + root.state.target; color: #354e30; font-size: 15px; font-weight: 600; vertical-alignment: center; }
-                                    Text { text: round(root.state.progress * 100) + "%"; font-size: 26px; color: #416c37; horizontal-alignment: right; }
-                                }
-                                Rectangle {
-                                    height: 7px; background: #e5ecdc; border-radius: 4px;
-                                    Rectangle { width: parent.width * root.state.progress; background: #668c4f; border-radius: 4px; }
-                                    accessible-role: progress-indicator; accessible-label: "Firmware transfer";
-                                    accessible-value-minimum: 0; accessible-value-maximum: 100;
-                                    accessible-value: round(root.state.progress * 100);
-                                }
-                                Label { text: root.state.transfer-label; font-size: 12px; }
-                                Label { text: "✓  Package verified"; color: #5c7549; }
-                                Text { text: "●  Writing firmware and waiting for power-off"; color: #355b30; font-size: 14px; font-weight: 600; }
-                                Label { text: "○  Restart & verify"; }
-                            }
-                        }
-                        Notice { text: root.state.notice; warning: false; }
-                    }
-
-                    // Page 4: Awaiting restart & auto-verification
-                    if root.state.page == Page.restart: VerticalLayout {
-                        spacing: 14px; alignment: start; vertical-stretch: 1;
-                        Rectangle {
-                            background: #fffefa; border-width: 1px; border-color: #d9e1d3; border-radius: 8px;
-                            VerticalLayout {
-                                padding: 18px; spacing: 10px;
-                                Label { text: "✓  Firmware transfer completed"; color: #416c37; }
-                                Label {
-                                    text: root.state.bluetooth
-                                        ? "1. Power the controller off and turn it on normally."
-                                        : "1. Turn the controller on normally once (with USB-C power if battery is low).";
-                                }
-                                HorizontalLayout {
-                                    spacing: 6px; alignment: start;
-                                    Label { text: "2. Power off, then"; vertical-alignment: center; horizontal-stretch: 0; }
-                                    ModeKeys { bluetooth: root.state.bluetooth; }
-                                }
-                                Label { text: "3. Version verification runs automatically when it reconnects."; font-size: 12px; }
-                            }
-                        }
-                        if root.state.notice != "": Notice { text: root.state.notice; warning: root.state.warning; }
-                    }
-
-                    // Page 5: Verified
-                    if root.state.page == Page.verified: VerticalLayout {
-                        spacing: 16px; alignment: start; vertical-stretch: 1;
-                        Rectangle {
-                            background: #f2f7ea; border-color: #d4e0c9; border-width: 1px; border-radius: 8px;
-                            HorizontalLayout {
-                                padding: 20px; spacing: 14px;
-                                Text { text: "✓"; font-size: 32px; color: #416c37; vertical-alignment: center; horizontal-stretch: 0; }
-                                VerticalLayout {
-                                    spacing: 3px;
-                                    Text { text: root.state.component-name; color: #293e2d; font-size: 16px; font-weight: 600; }
-                                    Label { text: "Confirmed by fresh readback after restart"; font-size: 12px; }
-                                }
-                                Text { text: root.state.target; color: #416c37; font-size: 30px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
-                            }
-                        }
-                        Label { text: "You can disconnect USB or switch to the other firmware component."; }
-                    }
-
-                    // Page 6: Recovery hold ONLY (OutcomeUnknown / DestinationCreated / RecordNotFinalized)
-                    if root.state.page == Page.failed: VerticalLayout {
-                        spacing: 16px; alignment: start; vertical-stretch: 1;
-                        Text { text: "!"; font-size: 34px; color: #92662c; }
-                        Notice { text: root.state.error; warning: true; }
-                        Label { text: "Keep USB connected and leave the controller unchanged until you inspect the operation record."; }
-                    }
-
-                    // Action footer bar
-                    HorizontalLayout {
-                        spacing: 10px; vertical-stretch: 0;
-                        if root.state.page == Page.connect: ActionButton {
-                            text: "Local ZIP…";
-                            quiet: true;
-                            enabled: root.state.can-choose-package;
-                            clicked => { if root.demo-mode { files.show(); } else { root.choose-file(); } }
-                        }
-                        if root.state.page == Page.ready: ActionButton {
-                            text: "Inspect again";
-                            quiet: true;
-                            enabled: !root.state.busy;
-                            clicked => { root.inspect-controller(); }
-                        }
-                        if root.state.page == Page.writing: ActionButton {
-                            text: "Cancel";
-                            quiet: true;
-                            clicked => { root.cancel-operation(); }
-                        }
-                        if root.state.page == Page.failed: ActionButton {
-                            text: "View log";
-                            quiet: true;
-                            clicked => { root.log-open = true; }
-                        }
-                        if (root.state.page == Page.restart || root.state.page == Page.verified) && root.state.can-dismiss-verification: ActionButton {
-                            text: "Done";
-                            quiet: true;
-                            clicked => { root.dismiss-verification(); }
-                        }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
-                        if root.state.page == Page.ready && root.state.can-reinstall: ActionButton {
-                            text: "Reinstall " + root.state.target;
-                            enabled: !root.state.busy && !root.state.archive-busy;
-                            clicked => { root.reinstall-action(); }
-                        }
-                        primary := ActionButton {
-                            visible: root.state.page != Page.writing && root.state.page != Page.failed;
-                            primary: true;
-                            enabled: root.primary-enabled;
-                            text: root.primary-label;
-                            clicked => { root.primary-action(); }
-                        }
-                    }
-                }
+            if root.panel == Panel.product && root.tab == Tab.update: UpdaterView {
+                vertical-stretch: 1;
+                state: root.state;
+                product: root.product;
+                demo-mode: root.demo-mode;
+                allow-downgrade: root.allow-downgrade;
+                primary-enabled: root.primary-enabled;
+                primary-label: root.primary-label;
+                details-open <=> root.details-open;
+                archive-selected-index <=> root.archive-selected-index;
+                primary-action => { root.primary-action(); }
+                reinstall-action => { root.reinstall-action(); }
+                inspect-controller => { root.inspect-controller(); }
+                dismiss-verification => { root.dismiss-verification(); }
+                set-allow-downgrade(allow) => { root.set-allow-downgrade(allow); }
+                choose-file => { if root.demo-mode { root.panel = Panel.demo; } else { root.choose-file(); } }
+                cancel-operation => { root.cancel-operation(); }
+                archive-select(value) => { root.archive-select(value); }
+                archive-download => { root.archive-download(); }
+                archive-refresh => { root.archive-refresh(); }
+                open-log => { root.panel = Panel.log; }
             }
-        }
-
-        // Bottom status bar
-        Rectangle { height: 1px; background: #dfe5d9; }
-        Rectangle {
-            height: 42px; background: #f8faf3;
-            HorizontalLayout {
-                padding-left: 18px; padding-right: 12px; spacing: 10px;
-                Label { text: root.demo-mode ? "DEMO · no device access" : "KK3 Max · NS39"; font-size: 11px; vertical-alignment: center; horizontal-stretch: 0; }
-                Label { text: root.state.status; font-size: 11px; vertical-alignment: center; }
-                Rectangle { background: transparent; horizontal-stretch: 1; }
-                if root.demo-mode: ActionButton { text: "Demo…"; quiet: true; enabled: !root.state.busy; clicked => { scenarios.show(); } }
-                if !root.demo-mode: ActionButton { text: "Open record…"; quiet: true; enabled: root.state.can-open-attempt; clicked => { root.open-attempt(); } }
-                ActionButton { text: root.log-open ? "Close log" : "Log"; quiet: true; clicked => { root.log-open = !root.log-open; } }
+            if root.panel == Panel.product && root.tab == Tab.guide: GuideView {
+                vertical-stretch: 1;
+                product: root.product;
             }
-        }
-    }
-
-    // Activity log drawer
-    if root.log-open: Rectangle {
-        x: root.sidebar-width + 1px; y: root.height - 280px;
-        width: root.width - root.sidebar-width - 1px; height: 237px;
-        background: #f4f8ed; border-width: 1px; border-color: #ccd9bf;
-        VerticalLayout {
-            padding: 16px; spacing: 8px;
-            HorizontalLayout {
-                Text { text: "Activity log"; color: #36532e; font-weight: 600; vertical-alignment: center; }
-                Rectangle { horizontal-stretch: 1; background: transparent; }
-                ActionButton { text: "Copy"; quiet: true; clicked => { log-text.select-all(); log-text.copy(); } }
-                ActionButton { text: "Close"; quiet: true; clicked => { root.log-open = false; } }
+            if root.panel == Panel.product && root.tab == Tab.notes: NotesView {
+                vertical-stretch: 1;
+                from <=> root.changelog-from;
+                to <=> root.changelog-to;
+                bluetooth: root.changelog-bluetooth;
+                summary: root.changelog-summary;
+                coverage: root.changelog-coverage;
+                error: root.changelog-error;
+                releases: root.changelog-releases;
+                compare => { root.compare-changelog(); }
+                select-component(bluetooth) => { root.select-changelog-component(bluetooth); }
             }
-            ScrollView {
-                content-width: self.width;
-                horizontal-scrollbar-policy: always-off;
-                VerticalLayout {
-                    log-text := TextInput {
-                        text: root.state.log; read-only: true; single-line: false;
-                        font-size: 12px; wrap: word-wrap; color: #334d32;
-                        selection-background-color: #cdddc1; selection-foreground-color: #24382f;
-                    }
-                }
+            if root.panel == Panel.picker: PickerView {
+                vertical-stretch: 1;
+                products: root.products;
+                filter: root.product-filter;
+                product-selected(id) => { root.select-product(id); }
+                filter-selected(index) => { root.select-filter(index); }
+                search-edited(text) => { root.search-products(text); }
+                close => { root.panel = Panel.product; }
             }
-        }
-    }
-
-    // Changelog popup
-    changelog := PopupWindow {
-        close-policy: close-on-click-outside;
-        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
-        width: 700px; height: 520px;
-        Rectangle { background: #fbfcf8; border-color: #c9d7bd; border-width: 1px; border-radius: 10px; }
-        VerticalLayout {
-            padding: 22px; spacing: 12px;
-            Text { text: "Firmware changelog"; color: #2d452d; font-size: 22px; font-weight: 600; }
-            Label { text: "KK3 Max · Choose versions to compare"; }
-            HorizontalLayout {
-                spacing: 8px; alignment: start;
-                ActionButton { text: "Main"; accessible-label: "Main changelog"; selected: !root.changelog-bluetooth; clicked => { root.select-changelog-component(false); } }
-                ActionButton { text: "Bluetooth"; accessible-label: "Bluetooth changelog"; selected: root.changelog-bluetooth; clicked => { root.select-changelog-component(true); } }
+            if root.panel == Panel.device: DeviceView {
+                vertical-stretch: 1;
+                device: root.opened-device;
+                choose(id) => { root.select-product(id); }
+                close => { root.panel = Panel.product; }
             }
-            HorizontalLayout {
-                spacing: 12px;
-                VerticalLayout {
-                    spacing: 4px;
-                    Label { text: "From version"; }
-                    LineEdit { text <=> root.changelog-from; accessible-label: "From version"; accepted => { root.compare-changelog(); } }
-                }
-                VerticalLayout {
-                    spacing: 4px;
-                    Label { text: "To version"; }
-                    LineEdit { text <=> root.changelog-to; accessible-label: "To version"; accepted => { root.compare-changelog(); } }
-                }
-                VerticalLayout {
-                    alignment: end;
-                    ActionButton { text: "Compare"; accessible-label: "Compare versions"; primary: true; clicked => { root.compare-changelog(); } }
-                }
+            if root.panel == Panel.log: LogView {
+                vertical-stretch: 1;
+                log: root.state.log;
+                close => { root.panel = Panel.product; }
             }
-            if root.changelog-error != "": Notice { text: root.changelog-error; warning: true; }
-            ScrollView {
-                content-width: self.width; horizontal-scrollbar-policy: always-off;
-                VerticalLayout {
-                    notes-text := TextInput {
-                        text: root.changelog-result; accessible-label: "Release notes";
-                        read-only: true; single-line: false; wrap: word-wrap;
-                        font-size: 13px; color: #334d32;
-                        selection-background-color: #cdddc1; selection-foreground-color: #24382f;
-                    }
-                }
+            if root.panel == Panel.demo: DemoView {
+                vertical-stretch: 1;
+                enabled-choices: !root.state.busy;
+                can-choose-package: root.state.can-choose-package;
+                scenario-selected(index) => { root.panel = Panel.product; root.tab = Tab.update; root.scenario-selected(index); }
+                select-package(index) => { root.panel = Panel.product; root.tab = Tab.update; root.select-package(index); }
+                usb-selected(index) => { root.usb-selected(index); }
+                close => { root.panel = Panel.product; }
             }
-            ActionButton { text: "Done"; accessible-label: "Close changelog"; clicked => { changelog.close(); } }
-        }
-    }
-
-    // Demo sample file picker popup
-    files := PopupWindow {
-        close-policy: close-on-click-outside;
-        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; width: 460px; height: 320px;
-        Rectangle { background: #fbfcf6; border-color: #c9d7bd; border-width: 1px; border-radius: 10px; }
-        VerticalLayout {
-            padding: 22px; spacing: 12px;
-            Text { text: "Choose sample file"; color: #2d452d; font-size: 22px; font-weight: 600; }
-            Label { text: "Demo files only"; }
-            ActionButton { text: root.state.bluetooth ? "NS39 · Bluetooth 5.07" : "NS39 · Main 5.9"; horizontal-stretch: 1; clicked => { root.select-package(0); files.close(); } }
-            ActionButton { text: "NS38 · wrong model"; horizontal-stretch: 1; clicked => { root.select-package(1); files.close(); } }
-            ActionButton { text: "Wrong component"; horizontal-stretch: 1; clicked => { root.select-package(2); files.close(); } }
-            ActionButton { text: "Long filename"; horizontal-stretch: 1; clicked => { root.select-package(3); files.close(); } }
-        }
-    }
-
-    // Help popup
-    help := PopupWindow {
-        close-policy: close-on-click-outside;
-        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; width: 440px; height: 420px;
-        Rectangle { background: #fbfcf6; border-color: #c9d7bd; border-width: 1px; border-radius: 10px; }
-        VerticalLayout {
-            padding: 22px; spacing: 12px;
-            Text { text: "Connection help"; color: #2d452d; font-size: 22px; font-weight: 600; }
-            if !root.state.can-troubleshoot: Label { text: "Keep USB connected and leave the controller unchanged."; }
-            if root.state.can-troubleshoot: VerticalLayout {
-                spacing: 10px;
-                Label { text: "Main and Bluetooth use separate update modes. Start with the controller off and USB-C connected."; }
-                Text { text: "Main firmware"; color: #293e2d; font-weight: 600; font-size: 13px; }
-                ModeKeys { bluetooth: false; }
-                Text { text: "Bluetooth firmware"; color: #293e2d; font-weight: 600; font-size: 13px; }
-                ModeKeys { bluetooth: true; }
-                Label { text: "After a Main flash, turn the controller on normally once (with USB-C power if battery is low) before re-entering APG + A to verify."; }
-                Label { text: "To switch modes: hold Mode to turn off, press Mode to turn on normally, then turn off again."; }
-            }
-            Rectangle { vertical-stretch: 1; background: transparent; }
-            ActionButton { text: "Done"; primary: true; clicked => { help.close(); } }
-        }
-    }
-
-    // Demo scenario popup
-    scenarios := PopupWindow {
-        close-policy: close-on-click-outside;
-        x: root.width - self.width - 16px; y: root.height - self.height - 50px; width: 340px; height: 450px;
-        Rectangle { background: #fbfcf6; border-color: #c9d7bd; border-width: 1px; border-radius: 10px; }
-        VerticalLayout {
-            padding: 18px; spacing: 8px;
-            Text { text: "Demo device condition"; color: #2d452d; font-size: 18px; font-weight: 600; }
-            Label { text: "Simulated device only · no hardware access"; font-size: 12px; }
-            ActionButton { text: "Normal device"; horizontal-stretch: 1; clicked => { root.scenario-selected(0); scenarios.close(); } }
-            ActionButton { text: "Already current"; horizontal-stretch: 1; clicked => { root.scenario-selected(1); scenarios.close(); } }
-            ActionButton { text: "Newer version"; horizontal-stretch: 1; clicked => { root.scenario-selected(2); scenarios.close(); } }
-            ActionButton { text: "Identity failure"; horizontal-stretch: 1; clicked => { root.scenario-selected(3); scenarios.close(); } }
-            ActionButton { text: "Transfer failure"; horizontal-stretch: 1; clicked => { root.scenario-selected(4); scenarios.close(); } }
-            ActionButton { text: "Verification failure"; horizontal-stretch: 1; clicked => { root.scenario-selected(5); scenarios.close(); } }
-            ActionButton { text: "Unknown version"; horizontal-stretch: 1; clicked => { root.scenario-selected(6); scenarios.close(); } }
         }
     }
 }

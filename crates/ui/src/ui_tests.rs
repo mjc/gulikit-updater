@@ -22,20 +22,43 @@ fn init_backend() {
     INITIALIZED.with(|()| {});
 }
 
-fn layout(ui: &AppWindow) {
+pub(super) fn layout(ui: &AppWindow) {
     i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
     ui.window().take_snapshot().unwrap();
 }
 
-fn element(ui: &AppWindow, label: &str) -> ElementHandle {
+pub(super) fn element(ui: &AppWindow, label: &str) -> ElementHandle {
     ElementHandle::find_by_accessible_label(ui, label)
         .next()
         .unwrap_or_else(|| panic!("missing UI element: {label}"))
 }
 
-fn click(ui: &AppWindow, label: &str) {
+pub(super) fn click(ui: &AppWindow, label: &str) {
     element(ui, label).mock_single_click(PointerEventButton::Left);
     layout(ui);
+}
+
+/// Everything the release-notes view shows for the current comparison.
+fn notes_text(ui: &AppWindow) -> String {
+    let releases = ui.get_changelog_releases();
+    let mut text = format!(
+        "{}\n{}",
+        ui.get_changelog_summary(),
+        ui.get_changelog_coverage()
+    );
+    for release in releases.iter() {
+        for part in [release.heading, release.changes, release.source] {
+            text.push('\n');
+            text.push_str(&part);
+        }
+    }
+    text
+}
+
+fn absent(ui: &AppWindow, label: &str) -> bool {
+    ElementHandle::find_by_accessible_label(ui, label)
+        .next()
+        .is_none()
 }
 
 fn key(ui: &AppWindow, text: impl Into<slint::SharedString>) {
@@ -85,7 +108,7 @@ fn normal_startup_never_presents_a_simulated_controller() {
         "startup must not open devices or start an update"
     );
     assert_eq!(
-        element(&app.ui, "Inspect controller").accessible_enabled(),
+        element(&app.ui, "Inspect device").accessible_enabled(),
         Some(true)
     );
     app.ui.invoke_inspect_controller();
@@ -103,9 +126,9 @@ fn normal_startup_never_presents_a_simulated_controller() {
 #[test]
 fn changelog_opens_before_connection_and_shows_intermediate_releases() {
     let app = LiveHarness::new();
-    click(&app.ui, "Changelog");
-    click(&app.ui, "Bluetooth changelog");
-    let notes = app.ui.get_changelog_result();
+    click(&app.ui, "Release notes");
+    click(&app.ui, "Bluetooth release notes");
+    let notes = notes_text(&app.ui);
     for version in ["3.24", "3.26", "3.27", "3.30", "3.31", "5.03", "5.07"] {
         assert!(notes.contains(&format!("Version {version}")));
     }
@@ -118,12 +141,7 @@ fn changelog_opens_before_connection_and_shows_intermediate_releases() {
         app.work.try_recv().is_err(),
         "reading notes must not access a device"
     );
-    for label in [
-        "From version",
-        "To version",
-        "Compare versions",
-        "Close changelog",
-    ] {
+    for label in ["From version", "To version", "Compare versions"] {
         inside_window(&app.ui, &element(&app.ui, label));
     }
 }
@@ -131,7 +149,7 @@ fn changelog_opens_before_connection_and_shows_intermediate_releases() {
 #[test]
 fn changelog_reports_invalid_input_and_can_recover() {
     let app = LiveHarness::new();
-    click(&app.ui, "Changelog");
+    click(&app.ui, "Release notes");
     app.ui.set_changelog_from("latest".into());
     click(&app.ui, "Compare versions");
     assert!(
@@ -139,25 +157,25 @@ fn changelog_reports_invalid_input_and_can_recover() {
             .get_changelog_error()
             .contains("Invalid main from version")
     );
-    assert!(app.ui.get_changelog_result().is_empty());
+    assert_eq!(app.ui.get_changelog_releases().row_count(), 0);
     app.ui.set_changelog_from("5.8".into());
     app.ui.set_changelog_to("5.9".into());
     click(&app.ui, "Compare versions");
     assert!(app.ui.get_changelog_error().is_empty());
-    assert!(app.ui.get_changelog_result().contains("analog trigger"));
+    assert!(notes_text(&app.ui).contains("analog trigger"));
     assert!(app.work.try_recv().is_err());
 }
 
 #[test]
-fn changelog_downgrade_labels_removed_changes_and_closes_cleanly() {
+fn changelog_downgrade_labels_removed_changes_and_returns_to_the_update() {
     let app = LiveHarness::new();
-    click(&app.ui, "Changelog");
-    click(&app.ui, "Bluetooth changelog");
+    click(&app.ui, "Release notes");
+    click(&app.ui, "Bluetooth release notes");
     app.ui.set_changelog_from("5.07".into());
     app.ui.set_changelog_to("3.23".into());
     click(&app.ui, "Compare versions");
-    assert!(app.ui.get_changelog_result().contains("Changes removed"));
-    click(&app.ui, "Close changelog");
+    assert!(notes_text(&app.ui).contains("Changes removed"));
+    click(&app.ui, "Update");
     assert!(
         ElementHandle::find_by_accessible_label(&app.ui, "Compare versions")
             .next()
@@ -169,18 +187,18 @@ fn changelog_downgrade_labels_removed_changes_and_closes_cleanly() {
 #[test]
 fn changelog_equal_versions_have_an_explicit_empty_result() {
     let app = LiveHarness::new();
-    click(&app.ui, "Changelog");
+    click(&app.ui, "Release notes");
     app.ui.set_changelog_from("5.9".into());
     app.ui.set_changelog_to("5.9".into());
     click(&app.ui, "Compare versions");
-    assert!(app.ui.get_changelog_result().contains("No version change"));
+    assert!(notes_text(&app.ui).contains("No version change"));
     assert!(app.work.try_recv().is_err());
 }
 
 #[test]
 fn changelog_fields_accept_keyboard_input() {
     let app = LiveHarness::new();
-    click(&app.ui, "Changelog");
+    click(&app.ui, "Release notes");
     app.ui.set_changelog_from("".into());
     app.ui.set_changelog_to("".into());
     for (label, value) in [("From version", "5.8"), ("To version", "5.9")] {
@@ -196,7 +214,7 @@ fn changelog_fields_accept_keyboard_input() {
     click(&app.ui, "Compare versions");
     assert_eq!(app.ui.get_changelog_from(), "5.8");
     assert_eq!(app.ui.get_changelog_to(), "5.9");
-    assert!(app.ui.get_changelog_result().contains("analog trigger"));
+    assert!(notes_text(&app.ui).contains("analog trigger"));
     assert!(app.work.try_recv().is_err());
 }
 
@@ -205,7 +223,7 @@ fn changelog_keyboard_does_not_activate_the_ready_updater() {
     let app = LiveHarness::new_mode(true);
     app.prepare_main();
     assert!(app.ui.get_primary_enabled());
-    click(&app.ui, "Changelog");
+    click(&app.ui, "Release notes");
     key(&app.ui, slint::platform::Key::Return);
     key(&app.ui, " ");
     assert!(app.work.try_recv().is_err());
@@ -219,10 +237,10 @@ fn changelog_is_disabled_while_controller_inspection_is_busy() {
     assert!(app.work.try_recv().is_ok());
     assert!(app.ui.get_state().busy);
     assert_eq!(
-        element(&app.ui, "Changelog").accessible_enabled(),
+        element(&app.ui, "Release notes").accessible_enabled(),
         Some(false)
     );
-    click(&app.ui, "Changelog");
+    click(&app.ui, "Release notes");
     assert!(
         ElementHandle::find_by_accessible_label(&app.ui, "Compare versions")
             .next()
@@ -237,7 +255,7 @@ fn desktop_renders_both_components_and_routes_confirmed_inspection() {
 
     let app = LiveHarness::new();
     assert!(app.work.try_recv().is_err());
-    for size in [(760., 600.), (1000., 660.)] {
+    for size in [(880., 640.), (1080., 720.)] {
         app.ui
             .window()
             .set_size(slint::LogicalSize::new(size.0, size.1));
@@ -267,7 +285,8 @@ fn desktop_renders_both_components_and_routes_confirmed_inspection() {
         app.work.try_recv().unwrap(),
         Work::Inspect {
             component: Component::Bluetooth,
-            confirmed: false
+            confirmed: false,
+            ..
         }
     ));
 }
@@ -281,7 +300,7 @@ fn controller_and_button_guidance_survive_display_scale_changes() {
             .dispatch_event(WindowEvent::ScaleFactorChanged {
                 scale_factor: scale,
             });
-        let logical_size = slint::LogicalSize::new(760., 600.);
+        let logical_size = slint::LogicalSize::new(880., 640.);
         // The testing adapter assumes 1× in set_size; provide its backing size
         // and the logical resize event separately when simulating another scale.
         app.ui.window().set_size(logical_size.to_physical(scale));
@@ -289,12 +308,9 @@ fn controller_and_button_guidance_survive_display_scale_changes() {
             .window()
             .dispatch_event(WindowEvent::Resized { size: logical_size });
         layout(&app.ui);
-        let controller = element(&app.ui, "KK3 Max controller illustration");
+        let controller = element(&app.ui, "KK3 Max with APG and A ringed");
         inside_window(&app.ui, &controller);
-        inside_window(
-            &app.ui,
-            &element(&app.ui, "A button (rightmost in default Switch layout)"),
-        );
+        inside_window(&app.ui, &element(&app.ui, "A button"));
         let position = controller.absolute_position();
         let size = controller.size();
         let horizontal =
@@ -340,7 +356,7 @@ fn native_ready_enables_updates_only_on_supported_platforms() {
     assert_eq!(app.ui.get_state().page, Page::Ready);
     assert_eq!(app.ui.get_state().can_update, cfg!(target_os = "macos"));
     assert_eq!(app.ui.get_primary_enabled(), cfg!(target_os = "macos"));
-    click(&app.ui, "Update to 5.9  →");
+    click(&app.ui, "Update to 5.9");
     if cfg!(target_os = "macos") {
         assert!(matches!(
             app.work.try_recv().unwrap(),
@@ -419,125 +435,104 @@ fn recovery_hold_hides_connection_troubleshooting_advice() {
             _ => unreachable!(),
         };
         assert!(app.ui.get_state().notice.starts_with(expected_notice));
-        assert!(
-            ElementHandle::find_by_accessible_label(
-                &app.ui,
-                "Check the connection before continuing."
-            )
-            .next()
-            .is_none()
-        );
         element(
             &app.ui,
-            "Keep USB connected and leave the controller unchanged until you inspect the operation record.",
+            "Keep USB connected and leave the device unchanged until you inspect the operation record.",
         );
+        assert!(absent(&app.ui, "Enter update mode: Main firmware"));
+        assert!(absent(&app.ui, "Open record…"));
+        assert!(absent(&app.ui, "Done"));
         assert_eq!(
-            element(&app.ui, "Open record…").accessible_enabled(),
+            element(&app.ui, "Device guide").accessible_enabled(),
             Some(false)
         );
-        assert_eq!(
-            element(&app.ui, "Connection help").accessible_enabled(),
-            Some(false)
-        );
+        click(&app.ui, "View activity log");
+        assert_eq!(app.ui.get_panel(), Panel::Log);
         assert_eq!(app.ui.get_state().page, Page::Failed);
-        assert!(
-            ElementHandle::find_by_accessible_label(
-                &app.ui,
-                "1. Turn the controller off and connect it with USB-C."
-            )
-            .next()
-            .is_none()
-        );
     }
 }
 
 #[test]
-fn an_open_help_popup_replaces_mode_instructions_when_a_recovery_hold_arrives() {
+fn a_recovery_hold_replaces_whatever_view_is_open() {
     use gulikit_ui::live::{Event, Work};
-    let app = LiveHarness::new_mode(true);
-    app.prepare_main();
-    click(&app.ui, "Connection help");
-    element(
-        &app.ui,
-        "To switch modes: hold Mode to turn off, press Mode to turn on normally, then turn off again.",
-    );
-    // Invoke the bound action while help is open, then deliver the worker's result.
-    app.ui.invoke_primary_action();
-    assert!(matches!(app.work.try_recv().unwrap(), Work::Update { .. }));
-    app.send(Event::WorkerFailed("worker ended before progress".into()));
-    assert!(
-        ElementHandle::find_by_accessible_label(
-            &app.ui,
-            "To switch modes: hold Mode to turn off, press Mode to turn on normally, then turn off again."
-        )
-        .next()
-        .is_none()
-    );
-    element(
-        &app.ui,
-        "Keep USB connected and leave the controller unchanged.",
-    );
-    element(&app.ui, "Done");
+    for view in ["Device guide", "Activity log"] {
+        let app = LiveHarness::new_mode(true);
+        app.prepare_main();
+        // Invoke the bound action with another view open, then deliver the worker's result.
+        app.ui.invoke_primary_action();
+        assert!(matches!(app.work.try_recv().unwrap(), Work::Update { .. }));
+        if view == "Activity log" {
+            click(&app.ui, view);
+            assert_eq!(app.ui.get_panel(), Panel::Log);
+        } else {
+            app.ui.set_tab(Tab::Guide);
+        }
+        layout(&app.ui);
+        app.send(Event::WorkerFailed("worker ended before progress".into()));
+        assert_eq!(app.ui.get_panel(), Panel::Product, "{view}");
+        assert_eq!(app.ui.get_tab(), Tab::Update, "{view}");
+        element(&app.ui, "Recovery hold. Keep USB connected.");
+        element(&app.ui, "What to do now");
+        assert!(absent(&app.ui, "USB identification"));
+    }
 }
 
 #[path = "../tests/common/mod.rs"]
-mod live_fixtures;
+pub(super) mod live_fixtures;
 
-struct LiveHarness {
-    ui: AppWindow,
+pub(super) struct LiveHarness {
+    pub(super) ui: AppWindow,
     _timer: slint::Timer,
-    work: std::sync::mpsc::Receiver<gulikit_ui::live::Work>,
+    pub(super) work: std::sync::mpsc::Receiver<gulikit_ui::live::Work>,
     events: std::sync::mpsc::Sender<gulikit_ui::live::Event>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    archive_events: Option<std::sync::mpsc::Sender<gulikit_ui::archive::ArchiveEvent>>,
-    archive_requests: Option<std::sync::mpsc::Receiver<gulikit_ui::archive::Request>>,
+    archive_events: std::sync::mpsc::Sender<gulikit_ui::archive::ArchiveEvent>,
+    archive_requests: std::sync::mpsc::Receiver<gulikit_ui::archive::Request>,
+    detections: std::sync::mpsc::Sender<live_ui::DetectionEvent>,
+    scans: std::sync::mpsc::Sender<gulikit_ui::products::ScanOutcome>,
 }
 impl LiveHarness {
     fn new() -> Self {
         Self::new_mode(false)
     }
-    fn new_mode(demo: bool) -> Self {
-        init_backend();
-        let (requests, work) = std::sync::mpsc::channel();
-        let (events, replies) = std::sync::mpsc::channel();
-        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (ui, timer) = live_ui::create_mode(requests, replies, cancelled.clone(), demo).unwrap();
-        ui.show().unwrap();
-        ui.window().set_size(slint::LogicalSize::new(760., 600.));
-        layout(&ui);
-        Self {
-            ui,
-            _timer: timer,
-            work,
-            events,
-            cancelled,
-            archive_events: None,
-            archive_requests: None,
-        }
+    pub(super) fn new_mode(demo: bool) -> Self {
+        let (_, archive_requests) = std::sync::mpsc::channel();
+        Self::with_archive(demo, None, archive_requests)
     }
     fn new_with_archive_fixture(release_count: usize) -> Self {
         Self::new_with_archive_snapshot(archive_snapshot_fixture(release_count))
     }
-    fn new_with_archive_snapshot(snapshot: gulikit_archive::ArchiveSnapshot) -> Self {
+    pub(super) fn new_with_archive_snapshot(snapshot: gulikit_archive::ArchiveSnapshot) -> Self {
+        let (requests, archive_requests) = std::sync::mpsc::channel();
+        let archive = gulikit_ui::archive::ArchiveBrowser::from_snapshot(snapshot, requests);
+        Self::with_archive(false, Some(archive), archive_requests)
+    }
+    fn with_archive(
+        demo: bool,
+        archive: Option<gulikit_ui::archive::ArchiveBrowser>,
+        archive_requests: std::sync::mpsc::Receiver<gulikit_ui::archive::Request>,
+    ) -> Self {
         init_backend();
         let (requests, work) = std::sync::mpsc::channel();
         let (events, replies) = std::sync::mpsc::channel();
-        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (archive_requests, archive_request_rx) = std::sync::mpsc::channel();
         let (archive_events, archive_replies) = std::sync::mpsc::channel();
-        let archive =
-            gulikit_ui::archive::ArchiveBrowser::from_snapshot(snapshot, archive_requests);
-        let (ui, timer) = live_ui::create_mode_with_archive(
+        let (detections, auto_detect) = std::sync::mpsc::channel();
+        let (scans, scan_results) = std::sync::mpsc::channel();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ui, timer) = live_ui::create_test_mode(
             requests,
             replies,
             cancelled.clone(),
-            false,
-            archive,
-            archive_replies,
+            live_ui::TestInputs {
+                demo,
+                archive: archive.map(|archive| (archive, archive_replies)),
+                auto_detect: Some(auto_detect),
+                scans: Some(scan_results),
+            },
         )
         .unwrap();
         ui.show().unwrap();
-        ui.window().set_size(slint::LogicalSize::new(760., 600.));
+        ui.window().set_size(slint::LogicalSize::new(880., 640.));
         layout(&ui);
         Self {
             ui,
@@ -545,44 +540,68 @@ impl LiveHarness {
             work,
             events,
             cancelled,
-            archive_events: Some(archive_events),
-            archive_requests: Some(archive_request_rx),
+            archive_events,
+            archive_requests,
+            detections,
+            scans,
         }
     }
-    fn send(&self, event: gulikit_ui::live::Event) {
-        self.events.send(event).unwrap();
+    fn tick(&self) {
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
         layout(&self.ui);
     }
-    fn inspect_main(&self) {
+    pub(super) fn scan(&self, report: gulikit_core::identity::IdentificationReport) {
+        self.scans
+            .send(gulikit_ui::products::ScanOutcome::Report(report))
+            .unwrap();
+        self.tick();
+    }
+    pub(super) fn send_archive(&self, event: gulikit_ui::archive::ArchiveEvent) {
+        self.archive_events.send(event).unwrap();
+        self.tick();
+    }
+    fn detect(&self, event: live_ui::DetectionEvent) {
+        self.detections.send(event).unwrap();
+        self.tick();
+    }
+    pub(super) fn send(&self, event: gulikit_ui::live::Event) {
+        self.events.send(event).unwrap();
+        self.tick();
+    }
+    pub(super) fn inspect_main(&self) {
         use gulikit_ui::live::{Event, Work};
-        click(&self.ui, "Inspect controller");
+        click(&self.ui, "Inspect device");
         assert!(matches!(
             self.work.try_recv().unwrap(),
             Work::Inspect {
                 component: Component::Main,
-                confirmed: false
+                confirmed: false,
+                ..
             }
         ));
         self.send(Event::Inspected(live_fixtures::inspection()));
     }
-    fn prepare_main(&self) {
+    pub(super) fn prepare_main(&self) {
         use gulikit_ui::live::{Event, Work};
         self.inspect_main();
         click(&self.ui, "Local ZIP…");
         if self.ui.get_demo_mode() {
-            click(&self.ui, "NS39 · Main 5.9");
+            click(&self.ui, "Matching package");
             assert!(matches!(
                 self.work.try_recv().unwrap(),
                 Work::ChooseSample {
                     component: Component::Main,
                     sample: gulikit_ui::demo::SamplePackage::Matching,
+                    ..
                 }
             ));
         } else {
             assert!(matches!(
                 self.work.try_recv().unwrap(),
-                Work::ChoosePackage(Component::Main)
+                Work::ChoosePackage {
+                    component: Component::Main,
+                    ..
+                }
             ));
         }
         self.send(Event::Package {
@@ -672,7 +691,7 @@ fn archive_snapshot_fixture(release_count: usize) -> gulikit_archive::ArchiveSna
     ArchiveSnapshot::from_parts(&"a".repeat(40), &index.to_json().unwrap()).unwrap()
 }
 
-fn archived_package_info(
+pub(super) fn archived_package_info(
     record: &gulikit_archive::ReleaseRecord,
     revision: &str,
 ) -> gulikit_core::package::PackageInfo {
@@ -755,12 +774,12 @@ fn shared_controls_only_transfer_on_click_and_only_verify_after_fresh_readback()
     use gulikit_ui::live::{Event, Work};
     let app = LiveHarness::new_mode(true);
     assert_eq!(
-        element(&app.ui, "Inspect controller").accessible_enabled(),
+        element(&app.ui, "Inspect device").accessible_enabled(),
         Some(true)
     );
     assert!(app.work.try_recv().is_err());
     app.prepare_main();
-    click(&app.ui, "Update to 5.9  →");
+    click(&app.ui, "Update to 5.9");
     assert!(matches!(
         app.work.try_recv().unwrap(),
         Work::Update {
@@ -795,7 +814,7 @@ fn shared_controls_only_transfer_on_click_and_only_verify_after_fresh_readback()
     });
     assert_eq!(app.ui.get_state().page, Page::Restart);
     assert_eq!(app.ui.get_state().main_version, "5.8");
-    click(&app.ui, "Check version  →");
+    click(&app.ui, "Check version");
     assert!(matches!(
         app.work.try_recv().unwrap(),
         Work::Verify {
@@ -816,7 +835,7 @@ fn shared_cancel_requests_backend_cancellation_without_inventing_a_result() {
     use gulikit_ui::live::Event;
     let app = LiveHarness::new_mode(true);
     app.prepare_main();
-    click(&app.ui, "Update to 5.9  →");
+    click(&app.ui, "Update to 5.9");
     app.work.try_recv().unwrap();
     app.send(Event::Progress(Progress {
         submitted: 4096,
@@ -838,7 +857,7 @@ fn progress_updates_reuse_unchanged_text_and_still_present_recovery_holds() {
     use gulikit_ui::live::Event;
     let app = LiveHarness::new_mode(true);
     app.prepare_main();
-    click(&app.ui, "Update to 5.9  →");
+    click(&app.ui, "Update to 5.9");
     app.work.try_recv().unwrap();
     let before = app.ui.get_state();
     for confirmed in [79, 158, 237] {
@@ -863,10 +882,6 @@ fn progress_updates_reuse_unchanged_text_and_still_present_recovery_holds() {
             assert_eq!(before, after);
             assert_eq!(before.as_str().as_ptr(), after.as_str().as_ptr());
         }
-        assert_eq!(
-            after.notice.as_str().as_ptr(),
-            after.error.as_str().as_ptr()
-        );
     }
     app.send(Event::Progress(Progress {
         submitted: 4096,
@@ -876,21 +891,23 @@ fn progress_updates_reuse_unchanged_text_and_still_present_recovery_holds() {
     let held = app.ui.get_state();
     assert_eq!(held.progress.to_bits(), (237_f32 / 51_500.).to_bits());
     assert!(held.notice.contains("No retry or resume"));
-    assert_eq!(held.notice, held.error);
     assert!(!app.ui.get_primary_enabled());
     assert_eq!(held.log.as_str().as_ptr(), before.log.as_str().as_ptr());
 }
 
-struct DemoHarness {
-    app: LiveHarness,
+pub(super) struct DemoHarness {
+    pub(super) app: LiveHarness,
     device: gulikit_ui::demo::DemoDevice,
+    /// Rendering every progress event dominates the run time of catalog-wide tests.
+    render_progress: bool,
 }
 impl DemoHarness {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let app = LiveHarness::new_mode(true);
         Self {
             app,
             device: gulikit_ui::demo::DemoDevice::with_transfer_wait(|_| {}),
+            render_progress: true,
         }
     }
     fn pump(&mut self) {
@@ -898,19 +915,28 @@ impl DemoHarness {
         while let Ok(work) = self.app.work.try_recv() {
             let event = self
                 .device
-                .run(work, &self.app.cancelled, &mut |event| self.app.send(event))
+                .run(work, &self.app.cancelled, &mut |event| {
+                    if self.render_progress
+                        || !matches!(event, gulikit_ui::live::Event::Progress(_))
+                    {
+                        self.app.send(event);
+                    }
+                })
                 .unwrap_or_else(gulikit_ui::live::Event::Error);
             self.app.send(event);
         }
     }
-    fn click(&mut self, label: &str) {
+    pub(super) fn click(&mut self, label: &str) {
         click(&self.app.ui, label);
         self.pump();
     }
     fn prepare(&mut self) {
-        self.click("Inspect controller");
+        self.click("Inspect device");
+        self.choose_sample("Matching package");
+    }
+    pub(super) fn choose_sample(&mut self, label: &str) {
         self.click("Local ZIP…");
-        self.click("NS39 · Main 5.9");
+        self.click(label);
     }
 }
 #[test]
@@ -919,10 +945,10 @@ fn demo_controls_use_the_same_inspection_transfer_and_verification_callbacks() {
     element(&demo.app.ui, "DEMO");
     demo.prepare();
     assert!(demo.app.ui.get_state().can_update);
-    demo.click("Update to 5.9  →");
+    demo.click("Update to 5.9");
     assert_eq!(demo.app.ui.get_state().page, Page::Restart);
     assert_eq!(demo.app.ui.get_state().main_version, "5.8");
-    demo.click("Check version  →");
+    demo.click("Check version");
     assert_eq!(demo.app.ui.get_state().page, Page::Verified);
     assert_eq!(demo.app.ui.get_state().main_version, "5.9");
 }
@@ -938,7 +964,7 @@ fn simulator_profiles_are_device_conditions_and_never_skip_to_ui_success() {
         ("Unknown version", true),
     ] {
         let mut demo = DemoHarness::new();
-        demo.click("Demo…");
+        demo.click("Demo controls");
         inside_window(&demo.app.ui, &element(&demo.app.ui, label));
         demo.click(label);
         assert_eq!(
@@ -958,14 +984,12 @@ fn simulator_profiles_are_device_conditions_and_never_skip_to_ui_success() {
 #[test]
 fn simulator_menu_supports_keyboard_selection_and_escape() {
     let mut demo = DemoHarness::new();
-    demo.click("Demo…");
+    demo.click("Demo controls");
     key(&demo.app.ui, slint::platform::Key::Escape);
-    assert!(
-        ElementHandle::find_by_accessible_label(&demo.app.ui, "Demo scenario")
-            .next()
-            .is_none()
-    );
-    demo.click("Demo…");
+    assert_eq!(demo.app.ui.get_panel(), Panel::Product);
+    demo.click("Demo controls");
+    // The close button comes first, then the device conditions.
+    key(&demo.app.ui, slint::platform::Key::Tab);
     key(&demo.app.ui, slint::platform::Key::Tab);
     key(&demo.app.ui, slint::platform::Key::Return);
     demo.pump();
@@ -983,7 +1007,7 @@ fn package_picker_rejects_mismatch_and_wraps_long_filename() {
     demo.click("Local ZIP…");
     demo.click("Long filename");
     let state = demo.app.ui.get_state();
-    let label = format!("{} · {}", state.filename, state.payload);
+    let label = format!("{}, {}", state.filename, state.payload);
     let item = element(&demo.app.ui, &label);
     inside_window(&demo.app.ui, &item);
     assert!(
@@ -995,13 +1019,13 @@ fn package_picker_rejects_mismatch_and_wraps_long_filename() {
 #[test]
 fn simulated_connection_loss_preserves_observed_version_and_blocks_retry() {
     let mut demo = DemoHarness::new();
-    demo.click("Demo…");
+    demo.click("Demo controls");
     demo.click("Transfer failure");
     demo.click("Local ZIP…");
-    demo.click("NS39 · Main 5.9");
-    demo.click("Update to 5.9  →");
+    demo.click("Matching package");
+    demo.click("Update to 5.9");
     assert_eq!(demo.app.ui.get_state().page, Page::Failed);
-    element(&demo.app.ui, "Recovery hold");
+    element(&demo.app.ui, "Recovery hold. Keep USB connected.");
     element(&demo.app.ui, "Main firmware, 5.8");
     assert!(demo.app.ui.get_state().notice.contains("No retry"));
 }
@@ -1012,9 +1036,9 @@ fn log_is_read_only_copyable_and_has_visible_text() {
     demo.prepare();
     let ui = &demo.app.ui;
     ui.global::<Palette>()
-        .set_color_scheme(slint::language::ColorScheme::Dark);
-    click(ui, "Log");
-    let log = ElementHandle::find_by_element_id(ui, "AppWindow::log-text")
+        .set_color_scheme(slint::language::ColorScheme::Light);
+    click(ui, "Activity log");
+    let log = ElementHandle::find_by_element_id(ui, "LogView::log-text")
         .next()
         .unwrap();
     assert_eq!(log.accessible_read_only(), Some(true));
@@ -1033,9 +1057,9 @@ fn log_is_read_only_copyable_and_has_visible_text() {
         }
         for (x, pixel) in row.iter().enumerate() {
             if horizontal_inset.contains(&f64::from(u32::try_from(x).unwrap()))
-                && pixel.r < 128
-                && pixel.g < 150
-                && pixel.b < 128
+                && pixel.r > 180
+                && pixel.g > 180
+                && pixel.b > 180
             {
                 ink_pixels += 1;
             }
@@ -1043,13 +1067,13 @@ fn log_is_read_only_copyable_and_has_visible_text() {
     }
     assert!(
         ink_pixels > 20,
-        "log text must have dark ink on its light surface"
+        "log text must be light on its dark surface"
     );
 
     log.mock_single_click(PointerEventButton::Left);
     key(ui, "x");
     assert_eq!(log.accessible_value().unwrap(), ui.get_state().log);
-    click(ui, "Copy");
+    click(ui, "Copy log");
     slint::slint! {
         export component ClipboardProbe inherits Window {
             public function read-clipboard() -> string { input.paste(); return input.text; }
@@ -1071,17 +1095,18 @@ fn procedure_reminder_is_prominent_and_mode_switch_waits_for_inspection() {
         app.work.try_recv().is_err(),
         "show mode instructions before asking for fresh discovery"
     );
-    element(&app.ui, "Gear / Set button");
+    element(&app.ui, "Settings button (gear)");
     element(
         &app.ui,
-        "Switching modes: hold Mode to power off, turn on normally once, then power off again.",
+        "Switching modes? Hold Mode to power off, turn on normally once, then power off again.",
     );
-    click(&app.ui, "Inspect controller");
+    click(&app.ui, "Inspect device");
     assert!(matches!(
         app.work.try_recv().unwrap(),
         Work::Inspect {
             component: Component::Bluetooth,
-            confirmed: false
+            confirmed: false,
+            ..
         }
     ));
 }
@@ -1090,65 +1115,62 @@ fn procedure_reminder_is_prominent_and_mode_switch_waits_for_inspection() {
 fn both_component_flows_show_their_own_restart_procedure() {
     let mut demo = DemoHarness::new();
     demo.prepare();
-    demo.click("Update to 5.9  →");
+    demo.click("Update to 5.9");
     element(
         &demo.app.ui,
-        "1. Turn the controller on normally once (with USB-C power if battery is low).",
+        "Turn it on normally once, on USB power if the battery is low",
     );
-    demo.click("Check version  →");
+    demo.click("Check version");
     assert_eq!(demo.app.ui.get_state().page, Page::Verified);
-    demo.click("Bluetooth firmware  →");
+    demo.click("Continue to Bluetooth");
     assert_eq!(demo.app.ui.get_state().page, Page::Connect);
-    element(&demo.app.ui, "Gear / Set button");
-    demo.click("Inspect controller");
+    element(&demo.app.ui, "Settings button (gear)");
+    demo.click("Inspect device");
     demo.click("Local ZIP…");
-    demo.click("NS39 · Bluetooth 5.07");
-    demo.click("Update to 5.07  →");
+    demo.click("Matching package");
+    demo.click("Update to 5.07");
     assert_eq!(demo.app.ui.get_state().page, Page::Restart);
     element(
         &demo.app.ui,
-        "1. Power the controller off and turn it on normally.",
+        "Power the controller off and turn it on normally",
     );
-    element(&demo.app.ui, "Gear / Set button");
+    element(&demo.app.ui, "Settings button (gear)");
 }
 
 #[test]
 fn mode_instructions_show_accessible_button_icons_for_the_selected_component() {
     let app = LiveHarness::new();
     layout(&app.ui);
-    inside_window(&app.ui, &element(&app.ui, "(rightmost button)."));
-    let aps = element(&app.ui, "APS button (overlapping squares)");
-    let a = element(&app.ui, "A button (rightmost in default Switch layout)");
-    inside_window(&app.ui, &aps);
-    save_preview(&app.ui, "main-button-instructions");
-    inside_window(&app.ui, &element(&app.ui, "Inspect controller"));
-    inside_window(&app.ui, &element(&app.ui, "Open record…"));
-    inside_window(&app.ui, &a);
-    assert!(
-        aps.absolute_position().x < a.absolute_position().x,
-        "hold APG before pressing A"
-    );
-    click(&app.ui, "Bluetooth firmware, —");
-    inside_window(&app.ui, &element(&app.ui, "(rightmost button)."));
-    let gear = element(&app.ui, "Gear / Set button");
-    let a = element(&app.ui, "A button (rightmost in default Switch layout)");
-    inside_window(&app.ui, &gear);
-    save_preview(&app.ui, "bluetooth-button-instructions");
-    inside_window(&app.ui, &element(&app.ui, "Inspect controller"));
-    inside_window(&app.ui, &element(&app.ui, "Open record…"));
-    inside_window(&app.ui, &a);
-    assert!(
-        gear.absolute_position().x < a.absolute_position().x,
-        "hold Gear before pressing A"
-    );
-    assert!(
-        ElementHandle::find_by_accessible_label(&app.ui, "APS button (overlapping squares)")
-            .next()
-            .is_none()
-    );
+    for (component, hold, other) in [
+        (
+            "Main firmware, Not connected",
+            "APG button (overlapping squares)",
+            "Settings button (gear)",
+        ),
+        (
+            "Bluetooth firmware, —",
+            "Settings button (gear)",
+            "APG button (overlapping squares)",
+        ),
+    ] {
+        click(&app.ui, component);
+        let hold = element(&app.ui, hold);
+        let a = element(&app.ui, "A button");
+        for item in [&hold, &a] {
+            inside_window(&app.ui, item);
+        }
+        for label in ["Inspect device", "Open record…"] {
+            inside_window(&app.ui, &element(&app.ui, label));
+        }
+        assert!(
+            hold.absolute_position().y < a.absolute_position().y,
+            "hold the mode button before pressing A"
+        );
+        assert!(absent(&app.ui, other));
+    }
 }
 
-fn save_preview(ui: &AppWindow, name: &str) {
+pub(super) fn save_preview(ui: &AppWindow, name: &str) {
     let Some(directory) = std::env::var_os("GULIKIT_UI_PREVIEW_DIR") else {
         return;
     };
@@ -1171,7 +1193,10 @@ fn offline_package_controls_show_metadata_without_claiming_a_controller() {
     click(&app.ui, "Local ZIP…");
     assert!(matches!(
         app.work.try_recv().unwrap(),
-        Work::ChoosePackage(Component::Main)
+        Work::ChoosePackage {
+            component: Component::Main,
+            ..
+        }
     ));
     app.send(Event::Package {
         path: "offline.zip".into(),
@@ -1182,12 +1207,13 @@ fn offline_package_controls_show_metadata_without_claiming_a_controller() {
     assert!(!app.ui.get_state().connected);
     assert!(!app.ui.get_state().can_update);
     assert!(app.work.try_recv().is_err());
-    click(&app.ui, "Inspect controller");
+    click(&app.ui, "Inspect device");
     assert!(matches!(
         app.work.try_recv().unwrap(),
         Work::Inspect {
             component: Component::Main,
-            confirmed: false
+            confirmed: false,
+            ..
         }
     ));
     app.send(Event::Error(
@@ -1205,7 +1231,6 @@ fn archive_browser_keeps_many_versions_compact_and_hands_supported_download_to_l
     let app = LiveHarness::new_with_archive_fixture(40);
     app.inspect_main();
     layout(&app.ui);
-    save_preview(&app.ui, "archive-browser-40-releases-minimum-window");
     let version_picker = element(&app.ui, "Target firmware version");
     inside_window(&app.ui, &version_picker);
     assert_eq!(app.ui.get_state().archive_releases.row_count(), 40);
@@ -1239,20 +1264,14 @@ fn archive_browser_keeps_many_versions_compact_and_hands_supported_download_to_l
     );
 
     // Arrow-selecting fires download on the first move; complete it so the queued final selection dispatches.
-    let first = app.archive_requests.as_ref().unwrap().try_recv().unwrap();
+    let first = app.archive_requests.try_recv().unwrap();
     assert!(matches!(
         first,
         gulikit_ui::archive::Request::Download { .. }
     ));
-    app.archive_events
-        .as_ref()
-        .unwrap()
-        .send(ArchiveEvent::Failed("superseded".into()))
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    layout(&app.ui);
+    app.send_archive(ArchiveEvent::Failed("superseded".into()));
 
-    let request = app.archive_requests.as_ref().unwrap().try_recv().unwrap();
+    let request = app.archive_requests.try_recv().unwrap();
     let (snapshot, path) = match request {
         gulikit_ui::archive::Request::Download { snapshot, path } => (snapshot, path),
         gulikit_ui::archive::Request::Refresh | gulikit_ui::archive::Request::Shutdown => {
@@ -1267,17 +1286,11 @@ fn archive_browser_keeps_many_versions_compact_and_hands_supported_download_to_l
         "/Users/archive-test/Library/Caches/gulikit-updater/archives/{}/NS39_KK3_MAX_V5.9_revision-1.zip",
         "0123456789abcdef".repeat(4)
     );
-    app.archive_events
-        .as_ref()
-        .unwrap()
-        .send(ArchiveEvent::Downloaded {
-            path: cache_path.clone().into(),
-            record: Box::new(record),
-            inspection: Ok(DownloadInspection::Supported(live_fixtures::package())),
-        })
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    layout(&app.ui);
+    app.send_archive(ArchiveEvent::Downloaded {
+        path: cache_path.clone().into(),
+        record: Box::new(record),
+        inspection: Ok(DownloadInspection::Supported(live_fixtures::package())),
+    });
     assert_eq!(app.ui.get_state().page, Page::Ready);
     assert_eq!(
         app.ui.get_state().filename,
@@ -1285,7 +1298,6 @@ fn archive_browser_keeps_many_versions_compact_and_hands_supported_download_to_l
     );
     assert!(app.ui.get_state().archive_status.contains(&cache_path));
     assert!(app.ui.get_state().connected);
-    save_preview(&app.ui, "archive-browser-downloaded-long-cache-path");
 }
 
 #[test]
@@ -1298,13 +1310,7 @@ fn starting_an_archive_download_clears_the_previous_candidate_even_when_download
     layout(&app.ui);
     assert_eq!(app.ui.get_state().target, "No firmware selected");
     assert!(!app.ui.get_primary_enabled());
-    app.archive_events
-        .as_ref()
-        .unwrap()
-        .send(ArchiveEvent::Failed("offline".into()))
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    layout(&app.ui);
+    app.send_archive(ArchiveEvent::Failed("offline".into()));
     assert!(app.ui.get_state().archive_status.contains("offline"));
     assert_eq!(app.ui.get_state().target, "No firmware selected");
     assert!(!app.ui.get_primary_enabled());
@@ -1322,29 +1328,23 @@ fn archive_historical_download_offers_an_accessible_one_attempt_downgrade_contro
     app.ui.invoke_archive_download();
     layout(&app.ui);
     assert!(matches!(
-        app.archive_requests.as_ref().unwrap().try_recv().unwrap(),
+        app.archive_requests.try_recv().unwrap(),
         gulikit_ui::archive::Request::Download { .. }
     ));
 
     let cache_path = "/cache/KK3_NS38_NS39_V5.7.zip";
-    app.archive_events
-        .as_ref()
-        .unwrap()
-        .send(ArchiveEvent::Downloaded {
-            path: cache_path.into(),
-            record: Box::new(record.clone()),
-            inspection: Ok(DownloadInspection::Supported(archived_package_info(
-                &record, &revision,
-            ))),
-        })
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    layout(&app.ui);
+    app.send_archive(ArchiveEvent::Downloaded {
+        path: cache_path.into(),
+        record: Box::new(record.clone()),
+        inspection: Ok(DownloadInspection::Supported(archived_package_info(
+            &record, &revision,
+        ))),
+    });
 
     assert_eq!(app.ui.get_state().target, "5.7");
     assert!(app.ui.get_state().is_downgrade);
     assert!(app.ui.get_state().can_allow_downgrade);
-    let checkbox = element(&app.ui, "Allow downgrade to selected firmware");
+    let checkbox = element(&app.ui, "Allow downgrade to 5.7");
     assert_eq!(checkbox.accessible_enabled(), Some(true));
     inside_window(&app.ui, &checkbox);
     checkbox.invoke_accessible_default_action();
@@ -1392,23 +1392,12 @@ fn archive_combo_visible_value_tracks_rust_index_projection() {
     assert_eq!(app.ui.get_state().archive_selected, 1);
     assert_eq!(combo.accessible_value().unwrap(), selected);
     // Complete the triggered download before refreshing so the snapshot swap applies.
-    app.archive_events
-        .as_ref()
-        .unwrap()
-        .send(ArchiveEvent::Failed("cancelled".into()))
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+    app.send_archive(ArchiveEvent::Failed("cancelled".into()));
 
     let refreshed = archive_snapshot_fixture(5);
     let refreshed_index = refreshed.index().to_json().unwrap();
     let refreshed = ArchiveSnapshot::from_parts(&"b".repeat(40), &refreshed_index).unwrap();
-    app.archive_events
-        .as_ref()
-        .unwrap()
-        .send(ArchiveEvent::Refreshed(Ok(refreshed)))
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    layout(&app.ui);
+    app.send_archive(ArchiveEvent::Refreshed(Ok(refreshed)));
     assert_eq!(app.ui.get_state().archive_selected, 2);
     assert_eq!(
         app.ui.get_state().archive_releases.row_data(2).unwrap(),
@@ -1422,7 +1411,7 @@ fn transfer_worker_failure_before_progress_disables_all_device_actions() {
     use gulikit_ui::live::{Event, Work};
     let app = LiveHarness::new_mode(true);
     app.prepare_main();
-    click(&app.ui, "Update to 5.9  →");
+    click(&app.ui, "Update to 5.9");
     assert!(matches!(app.work.try_recv().unwrap(), Work::Update { .. }));
     app.send(Event::WorkerFailed("worker ended before progress".into()));
     assert_eq!(app.ui.get_state().page, Page::Failed);
@@ -1433,148 +1422,414 @@ fn transfer_worker_failure_before_progress_disables_all_device_actions() {
     assert!(app.work.try_recv().is_err());
 }
 
+fn attached_in_main_mode(generation: u64) -> live_ui::DetectionEvent {
+    use gulikit_updater::updater::Attachment;
+    let initial = Attachment::from(&live_fixtures::inspection().target);
+    live_ui::DetectionEvent::Attached(gulikit_ui::live::DetectedController {
+        component: Component::Main,
+        attachment: Attachment {
+            generation,
+            ..initial
+        },
+    })
+}
+
 #[test]
 fn desktop_auto_detects_plugged_in_controller_and_handles_disconnect() {
-    use super::live_ui::DetectionEvent;
-    use gulikit_ui::live::{DetectedController, Event, Work};
-    use gulikit_updater::updater::Attachment;
-    use std::sync::{Arc, atomic::AtomicBool, mpsc};
-
-    init_backend();
-    let (requests, work) = mpsc::channel();
-    let (events_tx, events_rx) = mpsc::channel();
-    let (detect_tx, detect_rx) = mpsc::channel();
-    let (ui, _timer) = super::live_ui::create_mode_with_auto_detect(
-        requests,
-        events_rx,
-        Arc::new(AtomicBool::new(false)),
-        detect_rx,
-        false,
-    )
-    .unwrap();
-    layout(&ui);
-    assert_eq!(ui.get_state().page, Page::Connect);
-    assert!(work.try_recv().is_err());
-
-    detect_tx
-        .send(DetectionEvent::Attached(DetectedController {
-            component: Component::Main,
-            attachment: Attachment::from(&live_fixtures::inspection().target),
-        }))
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    layout(&ui);
+    use gulikit_ui::live::{Event, Work};
+    let app = LiveHarness::new();
+    assert_eq!(app.ui.get_state().page, Page::Connect);
+    assert!(app.work.try_recv().is_err());
+    app.detect(attached_in_main_mode(7));
     assert!(matches!(
-        work.try_recv().unwrap(),
+        app.work.try_recv().unwrap(),
         Work::Inspect {
             component: Component::Main,
             confirmed: false,
+            ..
         }
     ));
-
-    events_tx
-        .send(Event::Inspected(live_fixtures::inspection()))
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    layout(&ui);
-    assert_eq!(ui.get_state().page, Page::Ready);
-    assert!(ui.get_state().connected);
-
-    detect_tx.send(DetectionEvent::Detached).unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    layout(&ui);
-    assert_eq!(ui.get_state().page, Page::Connect);
-    assert!(!ui.get_state().connected);
+    app.send(Event::Inspected(live_fixtures::inspection()));
+    assert_eq!(app.ui.get_state().page, Page::Ready);
+    assert!(app.ui.get_state().connected);
+    app.detect(live_ui::DetectionEvent::Detached);
+    assert_eq!(app.ui.get_state().page, Page::Connect);
+    assert!(!app.ui.get_state().connected);
 }
 
 #[test]
 fn desktop_auto_verifies_when_restarted_controller_reappears() {
-    use super::live_ui::DetectionEvent;
     use gulikit_core::update::Outcome;
-    use gulikit_ui::live::{DetectedController, Event, Work};
-    use gulikit_updater::updater::Attachment;
-    use std::sync::{Arc, atomic::AtomicBool, mpsc};
-
-    init_backend();
-    let (requests, work) = mpsc::channel();
-    let (events_tx, events_rx) = mpsc::channel();
-    let (detect_tx, detect_rx) = mpsc::channel();
-    let (ui, _timer) = super::live_ui::create_mode_with_auto_detect(
-        requests,
-        events_rx,
-        Arc::new(AtomicBool::new(false)),
-        detect_rx,
-        true,
-    )
-    .unwrap();
-    layout(&ui);
-
-    // Connect, select package, and complete transfer into Page::Restart.
-    let initial_attachment = Attachment::from(&live_fixtures::inspection().target);
-    detect_tx
-        .send(DetectionEvent::Attached(DetectedController {
-            component: Component::Main,
-            attachment: initial_attachment,
-        }))
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    let _ = work.try_recv().unwrap();
-    events_tx
-        .send(Event::Inspected(live_fixtures::inspection()))
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    click(&ui, "Local ZIP…");
-    click(&ui, "NS39 · Main 5.9");
-    let _ = work.try_recv().unwrap();
-    events_tx
-        .send(Event::Package {
-            path: "official.zip".into(),
-            info: live_fixtures::package(),
-        })
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    layout(&ui);
-    click(&ui, "Update to 5.9  →");
-    assert!(matches!(work.try_recv().unwrap(), Work::Update { .. }));
-    events_tx
-        .send(Event::Transferred {
-            record: "attempt.jsonl".into(),
-            result: live_fixtures::attempt(Outcome::TransferCompletedAwaitingVerification),
-        })
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    layout(&ui);
-    assert_eq!(ui.get_state().page, Page::Restart);
-
+    use gulikit_ui::live::{Event, Work};
+    let app = LiveHarness::new_mode(true);
+    app.prepare_main();
+    click(&app.ui, "Update to 5.9");
+    assert!(matches!(app.work.try_recv().unwrap(), Work::Update { .. }));
+    app.send(Event::Transferred {
+        record: "attempt.jsonl".into(),
+        result: live_fixtures::attempt(Outcome::TransferCompletedAwaitingVerification),
+    });
+    assert_eq!(app.ui.get_state().page, Page::Restart);
     // Reconnecting with a fresh generation automatically starts verification.
-    detect_tx.send(DetectionEvent::Detached).unwrap();
-    detect_tx
-        .send(DetectionEvent::Attached(DetectedController {
-            component: Component::Main,
-            attachment: Attachment {
-                ancestor: initial_attachment.ancestor,
-                generation: initial_attachment.generation + 1,
-            },
-        }))
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    layout(&ui);
+    app.detect(live_ui::DetectionEvent::Detached);
+    app.detect(attached_in_main_mode(8));
     assert!(matches!(
-        work.try_recv().unwrap(),
+        app.work.try_recv().unwrap(),
         Work::Verify {
             confirmed: true,
             same_controller: true,
             ..
         }
     ));
-    events_tx
-        .send(Event::Verified(live_fixtures::readback(
-            initial_attachment.generation + 1,
-            "5.9",
-        )))
-        .unwrap();
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
-    layout(&ui);
-    assert_eq!(ui.get_state().page, Page::Verified);
-    assert_eq!(ui.get_state().main_version, "5.9");
+    app.send(Event::Verified(live_fixtures::readback(8, "5.9")));
+    assert_eq!(app.ui.get_state().page, Page::Verified);
+    assert_eq!(app.ui.get_state().main_version, "5.9");
+}
+
+/// Labels of the product rows currently listed.
+fn listed(ui: &AppWindow) -> Vec<String> {
+    ui.get_products()
+        .iter()
+        .map(|row| row.name.to_string())
+        .collect()
+}
+
+fn catalog() -> &'static [gulikit_core::identity::CatalogEntry] {
+    gulikit_core::identity::DeviceCatalog::shared().entries()
+}
+
+/// Nothing on the update page may need scrolling to reach.
+fn above_actions(ui: &AppWindow, label: &str, context: &str) {
+    let item = element(ui, label);
+    let bottom = f64::from(item.absolute_position().y + item.size().height);
+    let action = element(ui, &ui.get_primary_label());
+    let limit = f64::from(action.absolute_position().y) - 12.;
+    assert!(
+        bottom <= limit,
+        "{context}: {label} ends at {bottom}, limit {limit}"
+    );
+}
+
+const SIZES: [(f32, f32); 2] = [(880., 640.), (1080., 720.)];
+
+#[test]
+fn category_filters_and_search_reach_every_catalog_product() {
+    let app = LiveHarness::new();
+    click(&app.ui, "Change device");
+    assert_eq!(app.ui.get_panel(), Panel::Picker);
+    assert_eq!(listed(&app.ui).len(), 22);
+    let mut found = 0;
+    for (filter, count) in [("Controllers", 18), ("Adapters", 3), ("Docks", 1)] {
+        click(&app.ui, filter);
+        assert_eq!(listed(&app.ui).len(), count, "{filter}");
+        found += count;
+    }
+    assert_eq!(found, 22);
+    click(&app.ui, "All");
+    assert_eq!(listed(&app.ui).len(), 22);
+
+    ElementHandle::find_by_accessible_label(&app.ui, "Search products")
+        .find(|item| {
+            item.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::TextInput)
+        })
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    key(&app.ui, "pc05");
+    assert_eq!(listed(&app.ui), ["Hyperlink 2"]);
+    key(&app.ui, "zz");
+    assert_eq!(listed(&app.ui), [""; 0]);
+    element(
+        &app.ui,
+        "No product matches. Clear the search or choose All.",
+    );
+    // Escape clears the search first, then closes the picker.
+    key(&app.ui, slint::platform::Key::Escape);
+    assert_eq!(listed(&app.ui).len(), 22);
+    assert_eq!(app.ui.get_panel(), Panel::Picker);
+    click(&app.ui, "KK3 Pro, NS38, untested");
+    assert_eq!(app.ui.get_product().id, "ns38");
+    assert_eq!(app.ui.get_panel(), Panel::Product);
+    assert!(
+        app.work.try_recv().is_err(),
+        "browsing must not open a device"
+    );
+}
+
+#[test]
+fn every_product_gets_the_updater_and_only_untested_models_are_flagged() {
+    let app = LiveHarness::new();
+    for product in catalog() {
+        app.ui.invoke_select_product(product.id.into());
+        for size in SIZES {
+            app.ui
+                .window()
+                .set_size(slint::LogicalSize::new(size.0, size.1));
+            layout(&app.ui);
+            let shown = app.ui.get_product();
+            assert_eq!(shown.id, product.id);
+            assert_eq!(
+                app.ui.get_state().components.row_count(),
+                product.components.len()
+            );
+            for component in app.ui.get_state().components.iter() {
+                inside_window(
+                    &app.ui,
+                    &element(
+                        &app.ui,
+                        &format!("{}, {}", component.title, component.version),
+                    ),
+                );
+            }
+            for label in ["Inspect device", "Local ZIP…", "Activity log"] {
+                let item = element(&app.ui, label);
+                inside_window(&app.ui, &item);
+                assert_eq!(item.accessible_enabled(), Some(true), "{}", product.id);
+            }
+            let hint = shown.connect_hint;
+            above_actions(&app.ui, &hint, product.id);
+            above_actions(&app.ui, "Local ZIP…", product.id);
+            let verified = product.id == "ns39";
+            assert_eq!(shown.verified, verified);
+            assert_eq!(absent(&app.ui, "Untested"), verified);
+            assert_eq!(absent(&app.ui, "Untested — at your own risk"), verified);
+            assert_eq!(absent(&app.ui, "Hardware verified"), !verified);
+        }
+    }
+    assert!(
+        app.work.try_recv().is_err(),
+        "selecting products must not open a device"
+    );
+}
+
+#[test]
+fn every_native_refusal_is_shown_in_the_workspace() {
+    use gulikit_ui::{
+        backend::{Device, NativeDevice},
+        live::Event,
+    };
+    let app = LiveHarness::new();
+    for product in catalog().iter().filter(|product| product.id != "ns39") {
+        app.ui.invoke_select_product(product.id.into());
+        layout(&app.ui);
+        for action in ["Inspect device", "Local ZIP…"] {
+            click(&app.ui, action);
+            let error = NativeDevice::default()
+                .run(
+                    app.work.try_recv().unwrap(),
+                    &std::sync::atomic::AtomicBool::new(false),
+                    &mut |_| panic!("a refused product cannot publish events"),
+                )
+                .unwrap_err();
+            assert!(error.contains("No file or device was opened."), "{error}");
+            app.send(Event::Error(error.clone()));
+            let state = app.ui.get_state();
+            assert_eq!(state.page, Page::Connect);
+            assert!(state.warning);
+            assert_eq!(state.notice, error);
+            above_actions(&app.ui, &error, product.id);
+            above_actions(&app.ui, "Local ZIP…", product.id);
+            assert!(!app.ui.get_state().can_update);
+        }
+    }
+}
+
+#[test]
+fn switching_products_never_carries_a_connection_or_package_across() {
+    let app = LiveHarness::new();
+    app.prepare_main();
+    assert_eq!(app.ui.get_state().page, Page::Ready);
+    let log = app.ui.get_state().log;
+
+    app.ui.invoke_select_product("ns38".into());
+    layout(&app.ui);
+    let state = app.ui.get_state();
+    assert_eq!(state.page, Page::Connect);
+    assert!(!state.connected && !state.has_target && !state.has_installed);
+    assert_eq!(state.main_version, "Not connected");
+    assert!(!state.can_update);
+    assert_eq!(state.log, log, "the session log covers every product");
+
+    // The update-mode USB IDs are shared, so an attachment must not be read
+    // automatically on behalf of an untested model.
+    app.detect(attached_in_main_mode(9));
+    assert!(app.work.try_recv().is_err());
+    assert_eq!(app.ui.get_state().page, Page::Connect);
+
+    app.ui.invoke_select_product("ns39".into());
+    layout(&app.ui);
+    let state = app.ui.get_state();
+    assert_eq!(state.page, Page::Connect);
+    assert!(!state.has_target && !state.can_update);
+}
+
+#[test]
+fn products_stay_locked_from_transfer_until_verification_and_during_a_hold() {
+    let mut demo = DemoHarness::new();
+    let blocked = |demo: &DemoHarness, page| {
+        assert_eq!(demo.app.ui.get_state().page, page);
+        demo.app.ui.invoke_select_product("ns38".into());
+        layout(&demo.app.ui);
+        assert_eq!(demo.app.ui.get_product().id, "ns39");
+        assert_eq!(demo.app.ui.get_state().page, page);
+    };
+    demo.prepare();
+    demo.click("Update to 5.9");
+    blocked(&demo, Page::Restart);
+    element(&demo.app.ui, "Finish this update before changing products.");
+
+    let mut demo = DemoHarness::new();
+    demo.click("Demo controls");
+    demo.click("Transfer failure");
+    demo.choose_sample("Matching package");
+    demo.click("Update to 5.9");
+    blocked(&demo, Page::Failed);
+    element(
+        &demo.app.ui,
+        "Products are locked during the recovery hold.",
+    );
+    assert!(!demo.app.ui.get_primary_enabled());
+    for label in ["Done", "Inspect device", "Read version again"] {
+        assert!(absent(&demo.app.ui, label), "{label}");
+    }
+    inside_window(&demo.app.ui, &element(&demo.app.ui, "View activity log"));
+
+    let app = LiveHarness::new_mode(true);
+    app.prepare_main();
+    click(&app.ui, "Update to 5.9");
+    assert_eq!(app.ui.get_state().page, Page::Writing);
+    app.ui.invoke_select_product("ns38".into());
+    layout(&app.ui);
+    assert_eq!(app.ui.get_product().id, "ns39");
+    inside_window(&app.ui, &element(&app.ui, "Cancel"));
+}
+
+#[test]
+fn every_product_completes_the_simulated_update_without_leaving_the_window() {
+    for product in catalog() {
+        let mut demo = DemoHarness::new();
+        demo.render_progress = false;
+        demo.app.ui.invoke_select_product(product.id.into());
+        layout(&demo.app.ui);
+        demo.prepare();
+        let state = demo.app.ui.get_state();
+        assert_eq!(state.page, Page::Ready, "{}", product.id);
+        assert!(state.can_update, "{}", product.id);
+        let update = demo.app.ui.get_primary_label();
+        inside_window(&demo.app.ui, &element(&demo.app.ui, &update));
+        demo.click(&update);
+        assert_eq!(demo.app.ui.get_state().page, Page::Restart);
+        above_actions(&demo.app.ui, "Then choose Check version.", product.id);
+        let notice = demo.app.ui.get_state().notice;
+        above_actions(&demo.app.ui, &notice, product.id);
+        demo.click("Check version");
+        assert_eq!(demo.app.ui.get_state().page, Page::Verified);
+        assert_eq!(demo.app.ui.get_state().installed, state.target);
+    }
+}
+
+#[test]
+fn usb_identification_states_what_it_knows_and_nothing_more() {
+    use gulikit_ui::demo::{UsbSample, usb_sample};
+    let app = LiveHarness::new();
+    element(&app.ui, "Looking for connected devices…");
+    app.scan(usb_sample(UsbSample::None));
+    element(&app.ui, "No GuliKit device found on USB.");
+
+    // Exact evidence opens the product directly.
+    app.scan(usb_sample(UsbSample::Identified));
+    click(&app.ui, "KK3 Pro, identified, 0079:181c · normal mode");
+    assert_eq!(app.ui.get_product().id, "ns38");
+    assert_eq!(app.ui.get_panel(), Panel::Product);
+
+    // A shared ID never names a model or changes the open product.
+    app.scan(usb_sample(UsbSample::SharedId));
+    assert_eq!(app.ui.get_product().id, "ns38");
+    click(
+        &app.ui,
+        "GuliKit device, model not confirmed, 0079:181c · normal mode",
+    );
+    assert_eq!(app.ui.get_panel(), Panel::Device);
+    let device = app.ui.get_opened_device();
+    assert_eq!(device.evidence, Evidence::Shared);
+    assert_eq!(device.candidates.row_count(), 18);
+    for size in SIZES {
+        app.ui
+            .window()
+            .set_size(slint::LogicalSize::new(size.0, size.1));
+        layout(&app.ui);
+        for row in device.candidates.iter() {
+            let label = if row.code.is_empty() {
+                format!("Choose {}", row.name)
+            } else {
+                format!("Choose {}, {}", row.name, row.code)
+            };
+            inside_window(&app.ui, &element(&app.ui, &label));
+        }
+    }
+    click(&app.ui, "Choose KK3 Max, NS39");
+    assert_eq!(app.ui.get_product().id, "ns39");
+    assert_eq!(app.ui.get_panel(), Panel::Product);
+
+    app.scan(usb_sample(UsbSample::Conflicting));
+    click(
+        &app.ui,
+        "Conflicting device, conflicting evidence, 8087:1024 · update mode",
+    );
+    assert_eq!(app.ui.get_opened_device().evidence, Evidence::Conflicting);
+    element(&app.ui, "The USB evidence contradicts itself");
+
+    // Losing the attachment closes its chooser.
+    app.scan(usb_sample(UsbSample::None));
+    assert_eq!(app.ui.get_panel(), Panel::Product);
+    app.scan(usb_sample(UsbSample::TwoDevices));
+    assert_eq!(app.ui.get_attached().row_count(), 2);
+    assert!(
+        app.work.try_recv().is_err(),
+        "identification never opens a device"
+    );
+}
+
+#[test]
+fn guide_text_stays_inside_the_page_for_every_product() {
+    let app = LiveHarness::new();
+    // Tall enough that nothing is scrolled out of view.
+    app.ui
+        .window()
+        .set_size(slint::LogicalSize::new(880., 2000.));
+    for product in catalog() {
+        app.ui.invoke_select_product(product.id.into());
+        app.ui.set_tab(Tab::Guide);
+        layout(&app.ui);
+        let shown = app.ui.get_product();
+        for note in shown
+            .usb
+            .iter()
+            .map(|pattern| pattern.note)
+            .chain(shown.components.iter().map(|part| part.notes))
+            .filter(|note| !note.is_empty())
+        {
+            let item = element(&app.ui, &note);
+            let right = item.absolute_position().x + item.size().width;
+            assert!(right <= 880. - 20., "{}: {note}", product.id);
+        }
+        app.ui.set_tab(Tab::Update);
+    }
+}
+
+#[test]
+fn escape_and_close_return_from_the_log_and_demo_controls() {
+    let demo = DemoHarness::new();
+    for (open, close, panel) in [
+        ("Activity log", "Close log", Panel::Log),
+        ("Demo controls", "Close demo controls", Panel::Demo),
+    ] {
+        click(&demo.app.ui, open);
+        assert_eq!(demo.app.ui.get_panel(), panel);
+        inside_window(&demo.app.ui, &element(&demo.app.ui, close));
+        key(&demo.app.ui, slint::platform::Key::Escape);
+        assert_eq!(demo.app.ui.get_panel(), Panel::Product);
+        click(&demo.app.ui, open);
+        click(&demo.app.ui, close);
+        assert_eq!(demo.app.ui.get_panel(), Panel::Product);
+    }
 }

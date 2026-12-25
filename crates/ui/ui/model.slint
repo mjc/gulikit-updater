@@ -1,0 +1,100 @@
+// Data shared between Rust and the views.
+export enum Page { connect, ready, writing, restart, verified, failed }
+export enum Tab { update, guide, notes }
+export enum Panel { product, picker, device, log, demo }
+export enum Evidence { identified, shared, conflicting, unrecognized }
+export enum Category { controller, adapter, dock }
+export enum StepIcon { none, power, cable, apg, gear, button-a, button-home, side-button }
+
+export struct Step { icon: StepIcon, second-icon: StepIcon, text: string }
+
+export struct ComponentRow { title: string, version: string, bluetooth: bool, selected: bool }
+
+export struct ViewState {
+    page: Page,
+    bluetooth: bool,
+    component-name: string,
+    components: [ComponentRow],
+    main-version: string,
+    bt-version: string,
+    installed: string,
+    target: string,
+    has-installed: bool,
+    has-target: bool,
+    filename: string,
+    payload: string,
+    digest: string,
+    progress: float,
+    transfer-label: string,
+    can-update: bool,
+    is-downgrade: bool,
+    can-allow-downgrade: bool,
+    is-reinstall: bool,
+    can-reinstall: bool,
+    can-choose-package: bool,
+    can-open-attempt: bool,
+    can-switch-component: bool,
+    can-troubleshoot: bool,
+    can-dismiss-verification: bool,
+    busy: bool,
+    connected: bool,
+    warning: bool,
+    notice: string,
+    status: string,
+    log: string,
+    archive-status: string,
+    archive-failed: bool,
+    archive-revision: string,
+    archive-releases: [string],
+    archive-selected: int,
+    archive-version: string,
+    archive-changelog: string,
+    archive-busy: bool,
+    archive-refreshing: bool,
+    archive-can-refresh: bool,
+    archive-can-download: bool,
+}
+
+export struct ProductRow {
+    id: string,
+    name: string,
+    code: string,
+    category: Category,
+    verified: bool,
+    identified: bool,
+    selected: bool,
+}
+
+export struct ComponentGuide { title: string, steps: [Step], volume: string, notes: string }
+export struct UsbPattern { id: string, mode: string, note: string }
+
+/// The active product, projected from the shared catalog.
+export struct ProductView {
+    id: string,
+    name: string,
+    code: string,
+    category: Category,
+    category-name: string,
+    verified: bool,
+    has-notes: bool,
+    connect-hint: string,
+    entry: [Step],
+    restart: [Step],
+    restart-hint: string,
+    usb-status: string,
+    remarks: string,
+    components: [ComponentGuide],
+    usb: [UsbPattern],
+}
+
+export struct AttachedRow { key: string, title: string, detail: string, evidence: Evidence, selected: bool }
+
+export struct AttachedView {
+    title: string,
+    detail: string,
+    reason: string,
+    evidence: Evidence,
+    candidates: [ProductRow],
+}
+
+export struct ReleaseNote { heading: string, changes: string, source: string }

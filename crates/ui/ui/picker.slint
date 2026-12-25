@@ -1,0 +1,82 @@
+// Product selection from the catalog, and from an ambiguous USB match.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ActionButton, Body, Field, Heading, Notice, PanelView, ProductGrid, Segment, Title } from "controls.slint";
+import { AttachedView, Evidence, ProductRow } from "model.slint";
+
+export component PickerView inherits PanelView {
+    in property <[ProductRow]> products;
+    in property <int> filter;
+    callback product-selected(string);
+    callback filter-selected(int);
+    callback search-edited(string);
+    VerticalLayout {
+        padding-left: Theme.margin;
+        padding-right: Theme.margin;
+        padding-top: 14px;
+        spacing: 12px;
+        Title { text: "Choose a device"; vertical-stretch: 0; }
+        HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 2px;
+            for name[index] in ["All", "Controllers", "Adapters", "Docks"]: Segment {
+                text: name;
+                selected: root.filter == index;
+                clicked => { root.filter-selected(index); }
+            }
+            Rectangle { min-width: 12px; horizontal-stretch: 1; }
+            Field { width: 160px; label: "Search products"; placeholder: "Name or code"; search: true; edited(text) => { root.search-edited(text); } }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                alignment: start;
+                padding-bottom: 12px;
+                if root.products.length == 0: Body { text: "No product matches. Clear the search or choose All."; font-size: 15px; }
+                ProductGrid {
+                    products: root.products;
+                    label: "Products";
+                    show-support: true;
+                    chosen(id) => { root.product-selected(id); }
+                }
+            }
+        }
+    }
+}
+
+/// Lets the user say which model is connected when USB evidence cannot.
+export component DeviceView inherits PanelView {
+    in property <AttachedView> device;
+    callback choose(string);
+    property <length> inner: root.width - 2 * Theme.margin;
+    ScrollView {
+        content-width: self.width;
+        horizontal-scrollbar-policy: always-off;
+        VerticalLayout {
+            padding-left: Theme.margin;
+            padding-right: Theme.margin;
+            padding-top: 14px;
+            padding-bottom: 12px;
+            spacing: 12px;
+            alignment: start;
+            Title { text: root.device.title; width: root.inner; }
+            Notice {
+                available-width: root.inner;
+                title: root.device.evidence == Evidence.shared ? "USB cannot tell which model this is"
+                    : root.device.evidence == Evidence.conflicting ? "The USB evidence contradicts itself"
+                    : root.device.evidence == Evidence.identified ? "Identified" : "Not a documented GuliKit device";
+                text: root.device.reason;
+            }
+            if root.device.candidates.length > 0: Heading { text: "Which code is on the label?"; }
+            if root.device.candidates.length > 0: ProductGrid {
+                products: root.device.candidates;
+                label: "Possible models";
+                verb: "Choose ";
+                chosen(id) => { root.choose(id); }
+            }
+            if root.device.candidates.length == 0: Body { text: "Disconnect other GuliKit devices and scan again, or choose Change device."; width: root.inner; font-size: 15px; }
+        }
+    }
+}

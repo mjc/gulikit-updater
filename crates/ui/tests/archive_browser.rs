@@ -320,3 +320,69 @@ fn published_compiled_releases_download_and_inspect_through_ui_bridge() {
         assert_eq!(info.archive_sha256, release.archive_sha256);
     }
 }
+
+/// Archive namespaces published on the firmware branch, in catalog order.
+const PUBLISHED: [(&str, &str); 22] = [
+    ("ns39", "kk3-max"),
+    ("ns38", "kk3-pro"),
+    ("ns37", "kk3-ns37"),
+    ("ns09t", "kk2t"),
+    ("kingkong-2", "kingkong2"),
+    ("kingkong-2-pro", "kingkong2-pro"),
+    ("zen-pro", "zen-pro"),
+    ("kingkong-original", "kingkong"),
+    ("kingkong-pro-original", "kingkong-pro"),
+    ("ns68", "tt-pro"),
+    ("ns69", "tt-max"),
+    ("es", "es"),
+    ("es-pro", "es-pro"),
+    ("es-max", "es-max"),
+    ("ns18", "elves"),
+    ("ns19", "elves-pro"),
+    ("ns58", "elves-2"),
+    ("ns59", "elves-2-pro"),
+    ("ns36", "goku-2"),
+    ("pc05", "hyperlink-2-pc05"),
+    ("kk3-hyperlink-adapter", "kk3-hyperlink-adapter"),
+    ("ns35", "switch-2-dock-ns35"),
+];
+
+#[test]
+fn every_catalog_product_lists_only_its_own_archived_releases() {
+    use gulikit_core::identity::DeviceCatalog;
+    let records = PUBLISHED
+        .iter()
+        .map(|(_, slug)| {
+            let filename = format!("{slug}.zip");
+            let mut metadata = record(ArchiveComponent::Base, "1.0", &filename, b"zip")
+                .metadata()
+                .clone();
+            metadata.product = (*slug).into();
+            if *slug != "kk3-max" {
+                metadata.member_kind = FirmwareMemberKind::RawBinary;
+            }
+            ReleaseRecord::measure(metadata, slug.as_bytes(), b"member", b"member").unwrap()
+        })
+        .collect();
+    let (mut browser, requests) = browser(snapshot(REVISION_1, records));
+    let products = DeviceCatalog::shared().entries();
+    assert_eq!(products.len(), PUBLISHED.len());
+    // Start elsewhere so the first product is a real change too.
+    browser.set_product(&products[1], Component::Main);
+    for (product, (id, slug)) in products.iter().zip(PUBLISHED) {
+        assert_eq!(product.id, id);
+        assert!(browser.set_product(product, Component::Main));
+        assert_eq!(
+            browser.view().releases,
+            [format!("1.0 · {slug}.zip")],
+            "{id}"
+        );
+        // A component without releases falls back to the local file picker.
+        assert!(browser.set_component(Component::Bluetooth));
+        let view = browser.view();
+        assert_eq!(view.releases, [""; 0]);
+        assert!(view.status.contains("Choose a local ZIP"));
+        assert!(browser.selected_path().is_none());
+    }
+    assert!(requests.try_recv().is_err(), "browsing never downloads");
+}

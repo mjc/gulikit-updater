@@ -1,11 +1,16 @@
-use super::{AppWindow, Page, Palette};
-use gulikit_core::{package::Component, update::Progress};
+use super::{
+    AppWindow, Page, Palette, Panel, Tab,
+    workspace_ui::{self, DeviceAccess, sync},
+};
+use gulikit_core::{identity::ProductCategory, package::Component, update::Progress};
 use gulikit_ui::{
     Page as ModelPage,
     archive::{ArchiveBrowser, ArchiveEvent, ArchiveView, cache_directory},
     archive_package::DownloadInspection,
     backend::{NATIVE_UPDATE_SUPPORTED, NATIVE_UPDATE_UNAVAILABLE},
     live::{DetectedController, Event, LiveApp, Work},
+    products::{self, CategoryFilter, Evidence, ProductBrowser, ScanOutcome},
+    scan::UsbScanner,
 };
 use slint::ComponentHandle;
 use std::{
@@ -227,6 +232,11 @@ struct Driver {
     app: LiveApp,
     archive: ArchiveBrowser,
     auto_detect: AutoDetector,
+    browser: ProductBrowser,
+    scanner: UsbScanner,
+    scanning: bool,
+    demo: bool,
+    presented_page: ModelPage,
     auto_select_latest: bool,
     auto_selected_key: Option<(Component, String)>,
     requests: Sender<Work>,
@@ -236,6 +246,43 @@ struct Driver {
 impl Driver {
     fn sync_auto_detect_gate(&self) {
         self.auto_detect.set_allowed(self.app.can_auto_detect());
+        self.scanner.set_paused(self.app.is_busy());
+    }
+
+    fn device_access(&self) -> DeviceAccess {
+        if !self.demo
+            && products::is_hardware_verified(self.app.product())
+            && self.auto_detect.events.is_some()
+        {
+            DeviceAccess::Automatic
+        } else {
+            DeviceAccess::OnRequest
+        }
+    }
+
+    /// Make a catalog product active. Returns `false` while the current one is locked.
+    fn select_product(&mut self, id: &str) -> bool {
+        let Some(product) = gulikit_core::identity::DeviceCatalog::shared().get(id) else {
+            return false;
+        };
+        if self.app.product() != product {
+            if self.archive.is_busy() || !self.app.select_product(product) {
+                return false;
+            }
+            self.auto_selected_key = None;
+            self.archive.set_product(product, self.app.view().component);
+        }
+        self.browser.close();
+        true
+    }
+
+    fn receive_scan(&mut self) -> bool {
+        let Some(outcome) = self.scanner.latest() else {
+            return false;
+        };
+        self.scanning = false;
+        self.browser.accept_scan(outcome);
+        true
     }
 
     fn maybe_auto_select_latest(&mut self) -> bool {
@@ -263,7 +310,8 @@ impl Driver {
         while let Some(observation) = self.auto_detect.try_recv() {
             latest = Some(observation);
         }
-        let Some(observation) = latest else {
+        // Observations queued before the gate closed are stale; reopening it rescans.
+        let Some(observation) = latest.filter(|_| self.app.can_auto_detect()) else {
             return false;
         };
         let previous = {
@@ -346,9 +394,23 @@ impl Driver {
                 }
                 Ok(DownloadInspection::ArchivedOnly) => {
                     self.app.clear_selected_package();
-                    let message = "This historical archive release is cached for reference and is not yet supported for flashing.";
-                    self.app.set_selection_notice(message, true);
-                    self.archive.set_status(format!("Verified archive cached at {}. This historical version is not yet supported by the updater.", path.display()));
+                    let product = self.app.product();
+                    let message = if products::is_hardware_verified(product) {
+                        format!(
+                            "Version {} is saved for reference, but the updater cannot flash this historical release. Saved at {}",
+                            record.version(),
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "{name} {} downloaded and its hashes match. The native updater has no {name} package parser. Saved at {}",
+                            record.version(),
+                            path.display(),
+                            name = products::short_name(product),
+                        )
+                    };
+                    self.app.set_selection_notice(message.as_str(), true);
+                    self.archive.set_status(message);
                 }
                 Err(error) => {
                     let message = format!("Archive download could not be inspected: {error}");
@@ -361,7 +423,68 @@ impl Driver {
     }
 }
 
-fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
+/// Refresh product, device and guide data. Called when those inputs change, not for progress.
+fn present_browser(ui: &AppWindow, driver: &Driver) {
+    let view = driver.app.view();
+    let mut rows = ui.get_products();
+    sync(
+        &mut rows,
+        workspace_ui::product_rows(&driver.browser, view.product),
+    );
+    ui.set_products(rows);
+    let mut attached = ui.get_attached();
+    sync(&mut attached, workspace_ui::attached_rows(&driver.browser));
+    ui.set_attached(attached);
+    ui.set_attached_message(driver.browser.message().into());
+    if let Some(opened) = driver.browser.opened() {
+        ui.set_opened_device(workspace_ui::attached_view(
+            opened,
+            view.product,
+            &driver.browser,
+        ));
+    } else if ui.get_panel() == Panel::Device {
+        ui.set_panel(Panel::Product);
+    }
+    ui.set_product_filter(match driver.browser.filter() {
+        CategoryFilter::All => 0,
+        CategoryFilter::Only(ProductCategory::Controller) => 1,
+        CategoryFilter::Only(ProductCategory::Adapter) => 2,
+        CategoryFilter::Only(ProductCategory::Dock) => 3,
+    });
+    ui.set_product(workspace_ui::product_view(
+        view.product,
+        view.component,
+        &driver.browser,
+        driver.device_access(),
+    ));
+}
+
+fn show_updater(ui: &AppWindow) {
+    ui.set_panel(Panel::Product);
+    ui.set_tab(Tab::Update);
+}
+
+fn present(ui: &AppWindow, driver: &mut Driver) {
+    let page = driver.app.view().page;
+    if page != driver.presented_page {
+        driver.presented_page = page;
+        // Transfer phases need their controls and safety guidance on screen.
+        if !matches!(page, ModelPage::Connect | ModelPage::Ready) {
+            show_updater(ui);
+        }
+    }
+    let shown = ui.get_product();
+    if shown.id != driver.app.product().id
+        || ui.get_state().bluetooth != (driver.app.view().component == Component::Bluetooth)
+    {
+        present_browser(ui, driver);
+    }
+    ui.set_scanning(driver.scanning);
+    ui.set_can_scan(driver.scanner.can_request() && !driver.app.is_busy());
+    present_state(ui, &driver.app, &driver.archive);
+}
+
+fn present_state(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
     let v = app.view();
     let can_update = v.can_update && (ui.get_demo_mode() || NATIVE_UPDATE_SUPPORTED);
     ui.set_primary_enabled(
@@ -370,21 +493,20 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
     let mut primary_label = ui.get_primary_label();
     update_text(&mut primary_label, &v.primary_label);
     ui.set_primary_label(primary_label);
-    let component_name = if v.component == Component::Main {
-        "Main firmware"
-    } else {
-        "Bluetooth firmware"
-    };
+    let component_name = products::component_spec(v.product, v.component)
+        .map_or_else(String::new, |spec| {
+            products::component_title(&spec.component)
+        });
     let status = if v.busy && v.page != ModelPage::Writing {
         "Working…"
     } else {
         match v.page {
-            ModelPage::Connect => "Waiting for controller",
-            ModelPage::Ready => "Controller connected",
+            ModelPage::Connect => "Not connected",
+            ModelPage::Ready => "Connected",
             ModelPage::Writing => "Writing firmware",
             ModelPage::Restart => "Waiting for restart",
             ModelPage::Verified => "Version verified",
-            ModelPage::Failed => "Recovery hold",
+            ModelPage::Failed => "Recovery hold. Keep USB connected.",
         }
     };
     // Reuse Slint's shared string storage for unchanged fields during progress updates.
@@ -398,11 +520,14 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
         ModelPage::Failed => Page::Failed,
     };
     state.bluetooth = v.component == Component::Bluetooth;
-    update_text(&mut state.component_name, component_name);
+    update_text(&mut state.component_name, &component_name);
+    sync(&mut state.components, workspace_ui::component_rows(&v));
     update_text(&mut state.main_version, v.main_version);
     update_text(&mut state.bt_version, v.bt_version);
     update_text(&mut state.installed, v.installed);
     update_text(&mut state.target, v.target);
+    state.has_installed = v.has_installed;
+    state.has_target = v.has_target;
     update_text(&mut state.filename, &v.filename);
     update_text(&mut state.payload, v.payload);
     update_text(&mut state.digest, v.digest);
@@ -426,7 +551,6 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
     state.can_dismiss_verification = v.can_dismiss_verification;
     state.busy = v.busy;
     state.connected = v.connected;
-    state.identity_known = v.confirmed && v.connected;
     state.warning = v.warning || (v.can_update && !ui.get_demo_mode() && !NATIVE_UPDATE_SUPPORTED);
     let notice = if v.can_update && !ui.get_demo_mode() && !NATIVE_UPDATE_SUPPORTED {
         NATIVE_UPDATE_UNAVAILABLE
@@ -434,7 +558,6 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
         v.notice
     };
     update_text(&mut state.notice, notice);
-    state.error = state.notice.clone();
     ui.set_allow_downgrade(v.allow_downgrade);
     update_text(&mut state.status, status);
     update_log(&mut state.log, v.log);
@@ -445,17 +568,17 @@ fn present(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
 fn present_archive(state: &mut super::ViewState, view: &ArchiveView) {
     update_text(&mut state.archive_status, &view.status);
     update_text(&mut state.archive_revision, &view.revision);
-    state.archive_releases = slint::ModelRc::new(slint::VecModel::from(
+    sync(
+        &mut state.archive_releases,
         view.releases
             .iter()
             .map(|value| value.as_str().into())
-            .collect::<Vec<slint::SharedString>>(),
-    ));
+            .collect(),
+    );
     state.archive_selected = view.selected;
     update_text(&mut state.archive_version, &view.version);
-    update_text(&mut state.archive_filename, &view.filename);
-    update_text(&mut state.archive_details, &view.details);
     update_text(&mut state.archive_changelog, &view.changelog);
+    state.archive_failed = view.failed;
     state.archive_busy = view.busy;
     state.archive_refreshing = view.refreshing;
     state.archive_can_refresh = view.can_refresh;
@@ -521,12 +644,98 @@ fn act(
                 ));
             }
         }
-        present(&ui, &driver.app, &driver.archive);
+        present(&ui, &mut driver);
         driver.sync_auto_detect_gate();
     }
 }
 
+/// Run `action`, then refresh both the updater and the product list.
+fn browse(
+    ui: &slint::Weak<AppWindow>,
+    driver: &Rc<RefCell<Driver>>,
+    action: impl FnOnce(&AppWindow, &mut Driver),
+) {
+    if let Some(ui) = ui.upgrade() {
+        let mut driver = driver.borrow_mut();
+        action(&ui, &mut driver);
+        present_browser(&ui, &driver);
+        present(&ui, &mut driver);
+        driver.sync_auto_detect_gate();
+    }
+}
+
+fn activate_product(ui: &AppWindow, driver: &mut Driver, id: &str) {
+    if driver.select_product(id) {
+        ui.set_details_open(false);
+        show_updater(ui);
+    }
+}
+
+fn bind_browser_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>) {
+    {
+        let (weak, driver) = (ui.as_weak(), driver.clone());
+        ui.on_select_product(move |id| {
+            browse(&weak, &driver, |ui, driver| {
+                activate_product(ui, driver, &id);
+            });
+        });
+    }
+    {
+        let (weak, driver) = (ui.as_weak(), driver.clone());
+        ui.on_select_attached(move |key| {
+            let Ok(ancestor) = key.parse() else {
+                return;
+            };
+            browse(&weak, &driver, |ui, driver| {
+                let Some(attached) = driver.browser.open(ancestor) else {
+                    return;
+                };
+                if let (Evidence::Identified, [product]) =
+                    (attached.evidence, attached.candidates.as_slice())
+                {
+                    let id = product.id;
+                    activate_product(ui, driver, id);
+                    driver.browser.close();
+                } else {
+                    ui.set_panel(Panel::Device);
+                }
+            });
+        });
+    }
+    {
+        let (weak, driver) = (ui.as_weak(), driver.clone());
+        ui.on_select_filter(move |index| {
+            let filter = match index {
+                1 => CategoryFilter::Only(ProductCategory::Controller),
+                2 => CategoryFilter::Only(ProductCategory::Adapter),
+                3 => CategoryFilter::Only(ProductCategory::Dock),
+                _ => CategoryFilter::All,
+            };
+            browse(&weak, &driver, |_, driver| {
+                driver.browser.set_filter(filter);
+            });
+        });
+    }
+    {
+        let (weak, driver) = (ui.as_weak(), driver.clone());
+        ui.on_search_products(move |query| {
+            browse(&weak, &driver, |_, driver| driver.browser.set_query(&query));
+        });
+    }
+    {
+        let (weak, driver) = (ui.as_weak(), driver.clone());
+        ui.on_scan_usb(move || {
+            browse(&weak, &driver, |_, driver| {
+                if !driver.app.is_busy() {
+                    driver.scanning = driver.scanner.request();
+                }
+            });
+        });
+    }
+}
+
 fn bind_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
+    bind_browser_actions(ui, driver);
     bind_archive_actions(ui, driver);
     bind_demo_actions(ui, driver, demo);
     {
@@ -545,7 +754,7 @@ fn bind_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
             let mut driver = driver.borrow_mut();
             driver.app.set_allow_downgrade(allow);
             if let Some(ui) = weak.upgrade() {
-                present(&ui, &driver.app, &driver.archive);
+                present(&ui, &mut driver);
             }
         });
     }
@@ -598,7 +807,7 @@ fn bind_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
                     driver.app.clear_selected_package();
                 }
                 if let Some(ui) = weak.upgrade() {
-                    present(&ui, &driver.app, &driver.archive);
+                    present(&ui, &mut driver);
                 }
             }
         });
@@ -624,7 +833,7 @@ fn bind_archive_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>) {
             let mut driver = driver.borrow_mut();
             driver.archive.refresh();
             if let Some(ui) = weak.upgrade() {
-                present(&ui, &driver.app, &driver.archive);
+                present(&ui, &mut driver);
             }
         });
     }
@@ -641,7 +850,7 @@ fn bind_archive_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>) {
                 driver.archive.download();
             }
             if let Some(ui) = weak.upgrade() {
-                present(&ui, &driver.app, &driver.archive);
+                present(&ui, &mut driver);
             }
         });
     }
@@ -657,7 +866,7 @@ fn bind_archive_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>) {
                 driver.archive.download();
             }
             if let Some(ui) = weak.upgrade() {
-                present(&ui, &driver.app, &driver.archive);
+                present(&ui, &mut driver);
             }
         });
     }
@@ -665,7 +874,28 @@ fn bind_archive_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>) {
 
 fn bind_demo_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
     if demo {
-        use gulikit_ui::demo::{Profile, SamplePackage};
+        use gulikit_ui::demo::{Profile, SamplePackage, UsbSample, usb_sample};
+        let (weak, model) = (ui.as_weak(), driver.clone());
+        ui.on_usb_selected(move |index| {
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            if let Some(sample) = [
+                UsbSample::None,
+                UsbSample::Identified,
+                UsbSample::SharedId,
+                UsbSample::Conflicting,
+                UsbSample::TwoDevices,
+            ]
+            .get(index)
+            {
+                browse(&weak, &model, |_, driver| {
+                    driver
+                        .browser
+                        .accept_scan(ScanOutcome::Report(usb_sample(*sample)));
+                });
+            }
+        });
         let (weak, model) = (ui.as_weak(), driver.clone());
         ui.on_select_package(move |index| {
             let Ok(index) = usize::try_from(index) else {
@@ -709,7 +939,13 @@ struct ModeOptions {
     archive: ArchiveBrowser,
     archive_events: Receiver<ArchiveEvent>,
     auto_detect: AutoDetector,
+    scanner: UsbScanner,
     auto_select_latest: bool,
+}
+
+/// A scanner that never reports; demo results come from the demo controls.
+fn silent_scanner() -> UsbScanner {
+    UsbScanner::from_results(std::sync::mpsc::channel().1)
 }
 
 pub fn create_mode(
@@ -718,12 +954,12 @@ pub fn create_mode(
     cancelled: Arc<AtomicBool>,
     demo: bool,
 ) -> Result<(AppWindow, slint::Timer), slint::PlatformError> {
-    let (archive, archive_events) = ArchiveBrowser::spawn(cache_directory(), !demo && !cfg!(test));
+    let (archive, archive_events) = ArchiveBrowser::spawn(cache_directory(), !demo);
     #[cfg(target_os = "macos")]
-    let auto_detect = if !demo && !cfg!(test) {
-        AutoDetector::spawn_native()
-    } else {
+    let auto_detect = if demo {
         AutoDetector::disabled()
+    } else {
+        AutoDetector::spawn_native()
     };
     #[cfg(not(target_os = "macos"))]
     let auto_detect = AutoDetector::disabled();
@@ -736,52 +972,50 @@ pub fn create_mode(
             archive,
             archive_events,
             auto_detect,
-            auto_select_latest: !demo && !cfg!(test),
+            scanner: if demo {
+                silent_scanner()
+            } else {
+                UsbScanner::native()
+            },
+            auto_select_latest: !demo,
         },
     )
 }
 
+/// Injected inputs for headless tests; anything left out stays silent.
 #[cfg(test)]
-pub(super) fn create_mode_with_archive(
+#[derive(Default)]
+pub(super) struct TestInputs {
+    pub demo: bool,
+    pub archive: Option<(ArchiveBrowser, Receiver<ArchiveEvent>)>,
+    pub auto_detect: Option<Receiver<DetectionEvent>>,
+    pub scans: Option<Receiver<ScanOutcome>>,
+}
+
+#[cfg(test)]
+pub(super) fn create_test_mode(
     requests: Sender<Work>,
     events: Receiver<Event>,
     cancelled: Arc<AtomicBool>,
-    demo: bool,
-    archive: ArchiveBrowser,
-    archive_events: Receiver<ArchiveEvent>,
+    inputs: TestInputs,
 ) -> Result<(AppWindow, slint::Timer), slint::PlatformError> {
+    let (archive, archive_events) = inputs
+        .archive
+        .unwrap_or_else(|| ArchiveBrowser::spawn(cache_directory(), false));
     create_mode_inner(
         requests,
         events,
         cancelled,
         ModeOptions {
-            demo,
+            demo: inputs.demo,
             archive,
             archive_events,
-            auto_detect: AutoDetector::disabled(),
-            auto_select_latest: false,
-        },
-    )
-}
-
-#[cfg(test)]
-pub(super) fn create_mode_with_auto_detect(
-    requests: Sender<Work>,
-    events: Receiver<Event>,
-    cancelled: Arc<AtomicBool>,
-    auto_detect: Receiver<DetectionEvent>,
-    demo: bool,
-) -> Result<(AppWindow, slint::Timer), slint::PlatformError> {
-    let (archive, archive_events) = ArchiveBrowser::spawn(cache_directory(), false);
-    create_mode_inner(
-        requests,
-        events,
-        cancelled,
-        ModeOptions {
-            demo,
-            archive,
-            archive_events,
-            auto_detect: AutoDetector::from_receiver(auto_detect),
+            auto_detect: inputs
+                .auto_detect
+                .map_or_else(AutoDetector::disabled, AutoDetector::from_receiver),
+            scanner: inputs
+                .scans
+                .map_or_else(silent_scanner, UsbScanner::from_results),
             auto_select_latest: false,
         },
     )
@@ -798,23 +1032,36 @@ fn create_mode_inner(
         archive,
         archive_events,
         auto_detect,
+        scanner,
         auto_select_latest,
     } = options;
     let ui = AppWindow::new()?;
-    // Native widgets must use the same light palette as the fixed app surfaces.
+    // Native widgets sit on the dark console.
     ui.global::<Palette>()
-        .set_color_scheme(slint::language::ColorScheme::Light);
+        .set_color_scheme(slint::language::ColorScheme::Dark);
     ui.set_demo_mode(demo);
+    let mut browser = ProductBrowser::default();
+    if demo {
+        browser.accept_scan(ScanOutcome::Report(
+            gulikit_core::identity::IdentificationReport::NoDevice,
+        ));
+    }
     let driver = Rc::new(RefCell::new(Driver {
         app: LiveApp::default(),
         archive,
         auto_detect,
+        browser,
+        scanning: scanner.can_request(),
+        scanner,
+        demo,
+        presented_page: ModelPage::Connect,
         auto_select_latest,
         auto_selected_key: None,
         requests,
         cancelled,
     }));
-    present(&ui, &driver.borrow().app, &driver.borrow().archive);
+    present_browser(&ui, &driver.borrow());
+    present(&ui, &mut driver.borrow_mut());
     driver.borrow().sync_auto_detect_gate();
     bind_actions(&ui, &driver, demo);
     super::changelog_ui::bind(&ui);
@@ -845,8 +1092,17 @@ fn create_mode_inner(
             let (archive_changed, _) = driver.receive_archive_events(&archive_events);
             let detected_changed = driver.receive_auto_detect();
             let suggested_changed = driver.maybe_auto_select_latest();
-            if op_changed || archive_changed || detected_changed || suggested_changed {
-                present(&ui, &driver.app, &driver.archive);
+            let scan_changed = driver.receive_scan();
+            if scan_changed {
+                present_browser(&ui, &driver);
+            }
+            if op_changed
+                || archive_changed
+                || detected_changed
+                || suggested_changed
+                || scan_changed
+            {
+                present(&ui, &mut driver);
                 driver.sync_auto_detect_gate();
             }
             if closing.get() && !driver.app.is_busy() {

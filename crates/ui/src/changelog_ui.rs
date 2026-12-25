@@ -1,10 +1,10 @@
 //! Manual, read-only release-note comparison, independent of the updater worker.
-use super::AppWindow;
+use super::{AppWindow, ReleaseNote};
 use gulikit_core::{
-    changelog,
+    changelog::{self, Direction},
     package::{Component, Model},
 };
-use slint::ComponentHandle;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 fn compare(ui: &AppWindow) {
     let component = if ui.get_changelog_bluetooth() {
@@ -12,19 +12,45 @@ fn compare(ui: &AppWindow) {
     } else {
         Component::Main
     };
-    match changelog::compare(
-        Model::Kk3Max,
-        component,
-        &ui.get_changelog_from(),
-        &ui.get_changelog_to(),
-    ) {
+    let (from, to) = (ui.get_changelog_from(), ui.get_changelog_to());
+    match changelog::compare(Model::Kk3Max, component, &from, &to) {
         Ok(comparison) => {
-            ui.set_changelog_error(slint::SharedString::new());
-            ui.set_changelog_result(comparison.render_text().into());
+            let releases: Vec<_> = comparison
+                .releases()
+                .iter()
+                .map(|release| ReleaseNote {
+                    heading: release.release_date.map_or_else(
+                        || slint::format!("Version {}", release.version),
+                        |date| slint::format!("Version {} · {date}", release.version),
+                    ),
+                    changes: release
+                        .changes
+                        .iter()
+                        .map(|change| format!("• {change}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .into(),
+                    source: release.source_url.into(),
+                })
+                .collect();
+            let summary = match comparison.direction() {
+                Direction::Unchanged => slint::format!("No version change at {from}"),
+                _ if releases.is_empty() => {
+                    slint::format!("No recorded notes between {from} and {to}")
+                }
+                Direction::Upgrade => slint::format!("Changes added from {from} to {to}"),
+                Direction::Downgrade => {
+                    slint::format!("Changes removed going back from {from} to {to}")
+                }
+            };
+            ui.set_changelog_summary(summary);
+            ui.set_changelog_coverage(changelog::COVERAGE_NOTICE.into());
+            ui.set_changelog_error(SharedString::new());
+            ui.set_changelog_releases(ModelRc::new(VecModel::from(releases)));
         }
         Err(error) => {
-            ui.set_changelog_result(slint::SharedString::new());
-            ui.set_changelog_error(error.to_string().into());
+            ui.set_changelog_releases(ModelRc::default());
+            ui.set_changelog_error(slint::format!("{error}"));
         }
     }
 }
