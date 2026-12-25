@@ -52,10 +52,71 @@ static BOOL bot_profile(NSDictionary *p) {
          [p[@"bInterfaceSubClass"] intValue] == 6 &&
          [p[@"bInterfaceProtocol"] intValue] == 0x50;
 }
+static BOOL ascii_eq_ci(const char *a, size_t len, const char *b) {
+  size_t blen = strlen(b);
+  if (len != blen)
+    return NO;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char ca = (unsigned char)a[i];
+    unsigned char cb = (unsigned char)b[i];
+    if (ca >= 'A' && ca <= 'Z')
+      ca = (unsigned char)(ca - 'A' + 'a');
+    if (ca != cb)
+      return NO;
+  }
+  return YES;
+}
+static BOOL is_ascii_space(unsigned char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+         c == '\v';
+}
+static NSString *nonempty_string(id value) {
+  if (![value isKindOfClass:NSString.class])
+    return nil;
+  NSString *trimmed = [(NSString *)value
+      stringByTrimmingCharactersInSet:[NSCharacterSet
+                                          whitespaceAndNewlineCharacterSet]];
+  return trimmed.length > 0 ? trimmed : nil;
+}
 int gu_cached_storage_profile(const char *vendor, const char *product,
                               const char *revision) {
   return vendor && product && revision && !strcmp(vendor, "Gamepad") &&
          !strcmp(product, "Updater") && !strcmp(revision, "1.00");
+}
+int gu_guli_disk_storage_profile(const char *vendor, const char *product) {
+  if (!vendor || !product)
+    return 0;
+  const char *vs = vendor;
+  while (*vs && is_ascii_space((unsigned char)*vs))
+    vs++;
+  size_t vlen = strlen(vs);
+  while (vlen > 0 && is_ascii_space((unsigned char)vs[vlen - 1]))
+    vlen--;
+  const char *ps = product;
+  while (*ps && is_ascii_space((unsigned char)*ps))
+    ps++;
+  size_t plen = strlen(ps);
+  while (plen > 0 && is_ascii_space((unsigned char)ps[plen - 1]))
+    plen--;
+  return ascii_eq_ci(vs, vlen, "guli") && ascii_eq_ci(ps, plen, "disk");
+}
+int gu_is_gulikit_update_volume_label(const char *label) {
+  if (!label)
+    return 0;
+  const char *start = label;
+  while (*start && is_ascii_space((unsigned char)*start))
+    start++;
+  size_t len = strlen(start);
+  while (len > 0 && is_ascii_space((unsigned char)start[len - 1]))
+    len--;
+  if (len == 0)
+    return 0;
+  if (ascii_eq_ci(start, len, "gulikit") ||
+      ascii_eq_ci(start, len, "gulikit bt") ||
+      ascii_eq_ci(start, len, "gulikitpc05") ||
+      ascii_eq_ci(start, len, "gulikit dg3"))
+    return 1;
+  return len > 8 && ascii_eq_ci(start, 8, "gulikit ");
 }
 int gu_profile_candidate(uint16_t vendor, uint16_t product, int bot,
                          const char *name, int cached, uint64_t id,
@@ -77,6 +138,7 @@ static NSMutableDictionary *profile_state(void) {
   return [@{
     @"bot" : @NO,
     @"cached" : @NO,
+    @"guli_disk" : @NO,
     @"storage_identities" : [NSMutableArray new]
   } mutableCopy];
 }
@@ -112,6 +174,8 @@ static void observe_child(uint64_t root, uint64_t nearest, uint64_t entry,
     if (gu_cached_storage_profile(vendor.UTF8String, product.UTF8String,
                                   revision.UTF8String))
       state[@"cached"] = @YES;
+    if (gu_guli_disk_storage_profile(vendor.UTF8String, product.UTF8String))
+      state[@"guli_disk"] = @YES;
     [state[@"storage_identities"] addObject:@{
       @"entry" : @(entry),
       @"vendor" : vendor ?: NSNull.null,
@@ -190,13 +254,15 @@ char *gu_snapshot(uint64_t bound_id) {
         IOObjectRelease(children);
       BOOL bot = [state[@"bot"] boolValue];
       BOOL cached = [state[@"cached"] boolValue];
+      BOOL guli_disk = [state[@"guli_disk"] boolValue];
       NSArray *storage = state[@"storage_identities"];
       BOOL observed = [p[@"idVendor"] intValue] == 0x34d3 &&
                       [p[@"idProduct"] intValue] == 0x1100;
-      BOOL recognized = gu_profile_candidate(
-          [p[@"idVendor"] intValue], [p[@"idProduct"] intValue], bot,
-          [p[@"USB Vendor Name"] UTF8String], cached, entry_id(service),
-          bound_id);
+      BOOL recognized = guli_disk || gu_profile_candidate(
+                                         [p[@"idVendor"] intValue],
+                                         [p[@"idProduct"] intValue], bot,
+                                         [p[@"USB Vendor Name"] UTF8String],
+                                         cached, entry_id(service), bound_id);
       if (recognized) {
         uint64_t id = entry_id(service);
         if (!id)
@@ -206,11 +272,13 @@ char *gu_snapshot(uint64_t bound_id) {
           if (p[@"idVendor"] && p[@"idProduct"])
             c[@"usb"] =
                 @{@"vendor" : p[@"idVendor"], @"product" : p[@"idProduct"]};
-          c[@"observed_profile"] = (observed || cached) ? @YES : @NO;
+          c[@"observed_profile"] =
+              (observed || cached || guli_disk) ? @YES : @NO;
           c[@"storage_identities"] = storage;
           c[@"bluetooth_transport_candidate"] =
-              gu_bluetooth_candidate([p[@"idVendor"] intValue],
-                                     [p[@"idProduct"] intValue], bot)
+              (!guli_disk &&
+               gu_bluetooth_candidate([p[@"idVendor"] intValue],
+                                      [p[@"idProduct"] intValue], bot))
                   ? @YES
                   : @NO;
           devices[@(id)] = c;
@@ -254,13 +322,21 @@ char *gu_snapshot(uint64_t bound_id) {
       NSString *label =
           description[(__bridge NSString *)kDADiskDescriptionVolumeNameKey];
       BOOL recognized =
-          [label caseInsensitiveCompare:@"GuliKit"] == NSOrderedSame &&
-          label != nil;
+          gu_is_gulikit_update_volume_label(label.UTF8String) != 0;
       NSMutableDictionary *c = devices[@(id)];
       if (recognized && !id)
         [errors addObject:@"GuliKit volume has no physical USB ancestor"];
       if (recognized && id && !c) {
         c = candidate(id);
+        io_service_t dev = IOServiceGetMatchingService(
+            kIOMainPortDefault, IORegistryEntryIDMatching(id));
+        if (dev) {
+          NSDictionary *dp = properties(dev);
+          if (dp[@"idVendor"] && dp[@"idProduct"])
+            c[@"usb"] =
+                @{@"vendor" : dp[@"idVendor"], @"product" : dp[@"idProduct"]};
+          IOObjectRelease(dev);
+        }
         devices[@(id)] = c;
       }
       if (c && bsd) {
@@ -268,14 +344,18 @@ char *gu_snapshot(uint64_t bound_id) {
           [errors addObject:@"Candidate media description unavailable"];
         NSURL *url =
             description[(__bridge NSString *)kDADiskDescriptionVolumePathKey];
-        [c[@"disks"] addObject:@{
+        NSString *trimmedLabel = nonempty_string(label);
+        NSMutableDictionary *diskDict = [@{
           @"bsd" : bsd,
           @"mount" : url.path ?: @"",
           @"writable" : [description[(
               __bridge NSString *)kDADiskDescriptionMediaWritableKey] boolValue]
               ? @YES
               : @NO
-        }];
+        } mutableCopy];
+        if (trimmedLabel)
+          diskDict[@"volume_label"] = trimmedLabel;
+        [c[@"disks"] addObject:diskDict];
         if (url) {
           if (c[@"mount"])
             [errors addObject:@"Candidate has multiple mounted volumes"];
@@ -303,15 +383,6 @@ char *gu_snapshot(uint64_t bound_id) {
                 : strdup("{\"candidates\":[],\"incomplete\":[\"serialization "
                          "failed\"]}");
   }
-}
-
-static NSString *nonempty_string(id value) {
-  if (![value isKindOfClass:NSString.class])
-    return nil;
-  NSString *trimmed = [(NSString *)value
-      stringByTrimmingCharactersInSet:[NSCharacterSet
-                                          whitespaceAndNewlineCharacterSet]];
-  return trimmed.length > 0 ? trimmed : nil;
 }
 
 // Read-only IORegistry enumeration of connected USB devices for optional

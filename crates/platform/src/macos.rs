@@ -2,7 +2,9 @@
 //! all firmware, version, BOT and transaction decisions remain in the shared core.
 #![allow(unsafe_code)]
 
-pub use crate::discovery::{Disk, NativeCandidate, Snapshot, StorageIdentity};
+pub use crate::discovery::{
+    Disk, GuliTxtErrorKind, GuliTxtReadError, NativeCandidate, Snapshot, StorageIdentity,
+};
 use crate::{acquisition::AcquisitionError, volume::Volume};
 use gulikit_core::{
     bot::{self, BulkIo, Direction, MaxLun, TransferError, TransferFailureKind, validate_status},
@@ -29,6 +31,10 @@ unsafe extern "C" {
         product: *const c_char,
         revision: *const c_char,
     ) -> i32;
+    #[cfg(test)]
+    fn gu_guli_disk_storage_profile(vendor: *const c_char, product: *const c_char) -> i32;
+    #[cfg(test)]
+    fn gu_is_gulikit_update_volume_label(label: *const c_char) -> i32;
     #[cfg(test)]
     fn gu_bluetooth_candidate(vendor: u16, product: u16, bot: i32) -> i32;
     #[cfg(test)]
@@ -486,6 +492,37 @@ impl MainSession {
     #[must_use]
     pub fn target(&self) -> &NativeCandidate {
         &self.session.target
+    }
+
+    /// Read `GULI.TXT` from the selected Main volume while distinguishing an
+    /// absent file (common on adapters/receivers) from a corrupt, unsafe, or
+    /// unreadable file or a changed session/mount root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuliTxtReadError::MissingGuliTxt`] only when the session and
+    /// volume root remain intact and `GULI.TXT` does not exist; all other
+    /// failures return [`GuliTxtReadError::CorruptGuliTxt`].
+    pub fn read_version_classified(&mut self) -> Result<Vec<u8>, GuliTxtReadError> {
+        self.session
+            .check()
+            .map_err(GuliTxtReadError::CorruptGuliTxt)?;
+        match self.volume.read_version() {
+            Ok(raw) => {
+                self.check_session()
+                    .map_err(GuliTxtReadError::CorruptGuliTxt)?;
+                Ok(raw)
+            }
+            Err(error) => {
+                let root_intact = self.check_session().is_ok();
+                match crate::discovery::classify_guli_txt_error(&error, root_intact) {
+                    GuliTxtErrorKind::MissingGuliTxt => Err(GuliTxtReadError::MissingGuliTxt),
+                    GuliTxtErrorKind::CorruptGuliTxt => {
+                        Err(GuliTxtReadError::CorruptGuliTxt(error))
+                    }
+                }
+            }
+        }
     }
 }
 fn main_write_capability(supervised: bool, writable: bool) -> Result<(), String> {
@@ -1148,7 +1185,8 @@ pub fn read_main(confirmed: bool) -> Result<(NativeCandidate, Vec<u8>, MainVersi
 #[cfg(test)]
 mod tests {
     use super::{
-        NativeCandidate, Snapshot, gu_cached_storage_profile, gu_profile_candidate, transfer_result,
+        NativeCandidate, Snapshot, gu_cached_storage_profile, gu_guli_disk_storage_profile,
+        gu_is_gulikit_update_volume_label, gu_profile_candidate, transfer_result,
     };
     #[test]
     fn bluetooth_readback_cleanup_surrenders_without_resetting() {
@@ -1183,6 +1221,7 @@ mod tests {
                 bsd: "disk9".into(),
                 mount: mount.into(),
                 writable: true,
+                volume_label: None,
             }];
             assert!(super::bluetooth_media_capability(&disks).is_err());
             let exclusions = super::record_exclusions(&disks, |bsd| {
@@ -1298,6 +1337,72 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn native_update_volume_label_and_guli_disk_predicates_match_documented_labels() {
+        use std::ffi::CString;
+        let text = |value: &str| CString::new(value).unwrap();
+
+        for valid in [
+            "GuliKit",
+            "gulikit",
+            "  GuliKit  ",
+            "GuliKit BT",
+            "gulikit bt",
+            "GuliKitPC05",
+            "gulikitpc05",
+            "GuliKit DG3",
+            "Gulikit Dg3",
+            "GuliKit NS36",
+        ] {
+            let label = text(valid);
+            // SAFETY: synchronous pure bridge predicate with NUL-terminated buffer.
+            assert_eq!(
+                unsafe { gu_is_gulikit_update_volume_label(label.as_ptr()) },
+                1,
+                "expected {valid:?} to match"
+            );
+        }
+        // SAFETY: NULL is explicitly handled by the bridge predicate.
+        assert_eq!(
+            unsafe { gu_is_gulikit_update_volume_label(std::ptr::null()) },
+            0
+        );
+        for rejected in ["", "   ", "BACKUP", "NO NAME", "GuliKitBackup", "MyGuliKit"] {
+            let label = text(rejected);
+            // SAFETY: synchronous pure bridge predicate with NUL-terminated buffer.
+            assert_eq!(
+                unsafe { gu_is_gulikit_update_volume_label(label.as_ptr()) },
+                0,
+                "expected {rejected:?} to be rejected"
+            );
+        }
+
+        let guli = text("GULI");
+        let guli_padded = text("guli  ");
+        let disk = text("Disk");
+        let disk_padded = text(" DISK ");
+        let generic = text("Generic");
+        // SAFETY: synchronous pure bridge predicate with NUL-terminated buffers.
+        unsafe {
+            assert_eq!(
+                gu_guli_disk_storage_profile(guli.as_ptr(), disk.as_ptr()),
+                1
+            );
+            assert_eq!(
+                gu_guli_disk_storage_profile(guli_padded.as_ptr(), disk_padded.as_ptr()),
+                1
+            );
+            assert_eq!(
+                gu_guli_disk_storage_profile(generic.as_ptr(), disk.as_ptr()),
+                0
+            );
+            assert_eq!(
+                gu_guli_disk_storage_profile(std::ptr::null(), disk.as_ptr()),
+                0
+            );
+        }
+    }
+
     #[test]
     fn hub_and_sibling_devices_never_inherit_the_controllers_cached_storage_identity() {
         let nodes = serde_json::json!([

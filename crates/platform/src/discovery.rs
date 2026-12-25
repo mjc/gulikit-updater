@@ -34,6 +34,63 @@ pub struct Disk {
     pub bsd: String,
     pub mount: PathBuf,
     pub writable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_label: Option<String>,
+}
+
+/// Return `true` when `label` matches a documented `GuliKit` mass-storage
+/// update volume label (case-insensitive).
+///
+/// Recognizes `GuliKit`, `GuliKit BT`, `GuliKitPC05`, `GuliKit DG3`, and
+/// `GuliKit *` (prefix `GuliKit `). Unrelated labels such as `BACKUP`,
+/// `NO NAME`, or `GuliKitBackup` return `false`.
+#[must_use]
+pub fn is_gulikit_update_volume_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "gulikit" | "gulikit bt" | "gulikitpc05" | "gulikit dg3"
+    ) || lower.starts_with("gulikit ")
+}
+
+/// Classification of a `GULI.TXT` readback failure on a mass-storage update volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuliTxtErrorKind {
+    /// The mounted volume root is intact, but `GULI.TXT` does not exist.
+    MissingGuliTxt,
+    /// `GULI.TXT` is present or could not be safely read/validated, or the volume changed.
+    CorruptGuliTxt,
+}
+
+/// Structured error distinguishing an absent `GULI.TXT` from a corrupt or unsafe one.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum GuliTxtReadError {
+    /// The mounted update volume is intact, but does not contain `GULI.TXT`.
+    #[error("GULI.TXT is not present on the update volume")]
+    MissingGuliTxt,
+    /// `GULI.TXT` could not be safely read or failed validation, or the volume/session changed.
+    #[error("GULI.TXT read failed: {0}")]
+    CorruptGuliTxt(String),
+}
+
+/// Classify a `GULI.TXT` read error string from [`crate::volume::Volume::read_version`].
+///
+/// Only a clean `ENOENT` / "No such file or directory" failure while
+/// `volume_root_intact` is `true` is classified as [`GuliTxtErrorKind::MissingGuliTxt`];
+/// symlinks, oversized files, directories, vanished mounts, and permission errors
+/// remain [`GuliTxtErrorKind::CorruptGuliTxt`].
+#[must_use]
+pub fn classify_guli_txt_error(error: &str, volume_root_intact: bool) -> GuliTxtErrorKind {
+    if volume_root_intact
+        && (error.contains("ENOENT")
+            || error
+                .to_ascii_lowercase()
+                .contains("no such file or directory"))
+    {
+        GuliTxtErrorKind::MissingGuliTxt
+    } else {
+        GuliTxtErrorKind::CorruptGuliTxt
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub struct StorageIdentity {
@@ -230,6 +287,17 @@ pub(crate) fn is_bluetooth_storage_profile(identity: &StorageIdentity) -> bool {
         && identity.revision.as_deref() == Some("1.00")
 }
 
+pub(crate) fn is_guli_disk_storage_profile(identity: &StorageIdentity) -> bool {
+    identity
+        .vendor
+        .as_deref()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("guli"))
+        && identity
+            .product
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("disk"))
+}
+
 pub(crate) fn has_conflicting_model(
     manufacturer: Option<&str>,
     product: Option<&str>,
@@ -411,6 +479,100 @@ mod tests {
         snapshot.candidates[0].disks[0].writable = false;
         snapshot.candidates[0].storage_identities[0].entry = 3;
         assert_ne!(snapshot.select(true, Component::Main).unwrap(), original);
+    }
+
+    #[test]
+    fn update_volume_label_matching_covers_documented_labels_and_rejects_unrelated() {
+        for valid in [
+            "GuliKit",
+            "gulikit",
+            "GULIKIT",
+            "  GuliKit  ",
+            "GuliKit BT",
+            "gulikit bt",
+            "GuliKitPC05",
+            "gulikitpc05",
+            "GULIKITPC05",
+            "GuliKit DG3",
+            "Gulikit Dg3",
+            "gulikit dg3",
+            "GuliKit NS36",
+            "GuliKit Drive",
+        ] {
+            assert!(
+                is_gulikit_update_volume_label(valid),
+                "expected update volume label {valid:?} to match"
+            );
+        }
+
+        for rejected in [
+            "",
+            "   ",
+            "BACKUP",
+            "NO NAME",
+            "USB DISK",
+            "GuliKitBackup",
+            "MyGuliKit",
+            "Guli",
+            "PC05",
+            "DG3",
+        ] {
+            assert!(
+                !is_gulikit_update_volume_label(rejected),
+                "expected unrelated volume label {rejected:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn disk_volume_label_is_optional_for_backward_compatible_json() {
+        let legacy: Disk = serde_json::from_value(
+            serde_json::json!({"bsd":"disk2","mount":"/Volumes/GuliKit","writable":true}),
+        )
+        .unwrap();
+        assert_eq!(legacy.volume_label, None);
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("volume_label").is_none());
+
+        let labeled = Disk {
+            bsd: "disk3".into(),
+            mount: PathBuf::from("/Volumes/GuliKitPC05"),
+            writable: true,
+            volume_label: Some("GuliKitPC05".into()),
+        };
+        let labeled_json = serde_json::to_value(&labeled).unwrap();
+        assert_eq!(labeled_json["volume_label"], "GuliKitPC05");
+        let roundtrip: Disk = serde_json::from_value(labeled_json).unwrap();
+        assert_eq!(roundtrip, labeled);
+    }
+
+    #[test]
+    fn classify_guli_txt_error_distinguishes_missing_from_corrupt_and_vanished_root() {
+        assert_eq!(
+            classify_guli_txt_error("ENOENT: No such file or directory", true),
+            GuliTxtErrorKind::MissingGuliTxt
+        );
+        assert_eq!(
+            classify_guli_txt_error("No such file or directory (os error 2)", true),
+            GuliTxtErrorKind::MissingGuliTxt
+        );
+        assert_eq!(
+            classify_guli_txt_error("ENOENT: No such file or directory", false),
+            GuliTxtErrorKind::CorruptGuliTxt
+        );
+        for corrupt in [
+            "GULI.TXT must be a regular file",
+            "GULI.TXT exceeds 4096 bytes",
+            "ELOOP: Too many levels of symbolic links",
+            "Selected volume root changed; rediscovery is required",
+            "EACCES: Permission denied",
+        ] {
+            assert_eq!(
+                classify_guli_txt_error(corrupt, true),
+                GuliTxtErrorKind::CorruptGuliTxt,
+                "error {corrupt:?} should be CorruptGuliTxt"
+            );
+        }
     }
 
     #[test]

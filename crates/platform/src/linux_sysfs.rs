@@ -5,7 +5,7 @@
 
 use crate::discovery::{
     Disk, NativeCandidate, Snapshot, StorageIdentity, UsbIdentity, fnv1a_64, has_conflicting_model,
-    is_bluetooth_storage_profile,
+    is_bluetooth_storage_profile, is_guli_disk_storage_profile, is_gulikit_update_volume_label,
 };
 use gulikit_core::{identity::UsbDeviceObservation, package::Component, profile::UsbId};
 use std::{
@@ -253,12 +253,7 @@ pub fn discover_usb_observations_with_mounts(
         let (storage_vendor, storage_product) = storage_identities
             .first()
             .map_or((None, None), |id| (id.vendor.clone(), id.product.clone()));
-        let volume_label = mount
-            .as_deref()
-            .and_then(Path::file_name)
-            .and_then(|value| value.to_str())
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
+        let volume_label = mount.as_deref().and_then(volume_label_from_mount);
 
         observations.push(UsbDeviceObservation {
             ancestor,
@@ -357,13 +352,45 @@ fn inspect_usb_device(
         return;
     };
     let usb = UsbIdentity { vendor, product };
-    let component = if usb.matches_update_mode(Component::Main) {
-        Component::Main
+    let known_component = if usb.matches_update_mode(Component::Main) {
+        Some(Component::Main)
     } else if usb.matches_update_mode(Component::Bluetooth) {
-        Component::Bluetooth
+        Some(Component::Bluetooth)
     } else {
-        return;
+        None
     };
+
+    if known_component.is_none() {
+        // Non-standard update VID:PIDs (e.g. GuliKit BT, GuliKitPC05, GuliKit DG3,
+        // GuliKit NS36) are matched only when backed by GULI/Disk SCSI identity or a
+        // documented GuliKit update volume label. Probe privately so unrelated USB
+        // hubs, peripherals, and flash drives never pollute `incomplete`.
+        let mut probe_incomplete = Vec::new();
+        let mut probe_storage = Vec::new();
+        let mut probe_disks = Vec::new();
+        let mut probe_mount = None;
+        let probe_ancestor = fnv1a_64(&[b"linux-usb-probe", name.as_bytes()]);
+        collect_scsi_and_block(
+            device_path,
+            probe_ancestor,
+            mounts,
+            &mut probe_storage,
+            &mut probe_disks,
+            &mut probe_mount,
+            &mut probe_incomplete,
+        );
+        let has_guli_disk = probe_storage.iter().any(is_guli_disk_storage_profile);
+        let has_update_label = probe_disks.iter().any(|disk| {
+            disk.volume_label
+                .as_deref()
+                .is_some_and(is_gulikit_update_volume_label)
+        });
+        if !has_guli_disk && !has_update_label {
+            return;
+        }
+    }
+
+    let component = known_component.unwrap_or(Component::Main);
 
     let Some((busnum, devnum, devpath)) = read_session_keys(name, device_path, incomplete) else {
         return;
@@ -403,11 +430,24 @@ fn inspect_usb_device(
         product_name.as_deref(),
         &storage_identities,
     );
-    let observed_profile =
-        component == Component::Main || storage_identities.iter().any(is_bluetooth_storage_profile);
+    let has_guli_disk = storage_identities.iter().any(is_guli_disk_storage_profile);
+    let observed_profile = match component {
+        Component::Main => usb.matches_update_mode(Component::Main) || has_guli_disk,
+        Component::Bluetooth => storage_identities.iter().any(is_bluetooth_storage_profile),
+    };
     let bluetooth_transport_candidate =
         component == Component::Bluetooth && (!has_interface_descriptors || has_bot_interface);
-    let main_volume_candidate = mount.is_some();
+    let main_volume_candidate = if known_component.is_none() {
+        disks.iter().any(|disk| {
+            !disk.mount.as_os_str().is_empty()
+                && disk
+                    .volume_label
+                    .as_deref()
+                    .is_some_and(is_gulikit_update_volume_label)
+        }) || (has_guli_disk && mount.is_some())
+    } else {
+        mount.is_some()
+    };
 
     candidates.push(NativeCandidate {
         ancestor,
@@ -733,6 +773,15 @@ fn collect_block_devices(
     }
 }
 
+fn volume_label_from_mount(mount_point: &Path) -> Option<String> {
+    mount_point
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
 fn record_block_node(
     bsd_name: &str,
     sysfs_path: &Path,
@@ -760,6 +809,7 @@ fn record_block_node(
             bsd: bsd_name.to_owned(),
             mount: PathBuf::new(),
             writable: false,
+            volume_label: None,
         });
         return;
     }
@@ -774,6 +824,7 @@ fn record_block_node(
             bsd: bsd_name.to_owned(),
             mount: entry.mount_point.clone(),
             writable: entry.writable && !sysfs_ro,
+            volume_label: volume_label_from_mount(&entry.mount_point),
         });
     }
 }
@@ -1414,6 +1465,157 @@ proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
             }
             other => panic!("expected Single Exact ns35, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_standard_update_volume_labels_match_and_unrelated_flash_drives_are_rejected() {
+        for (dir_name, vid, pid, mount_name, expected_label) in [
+            ("1-2", "1234", "5678", "GuliKit\\040BT", "GuliKit BT"),
+            ("1-3", "1234", "5679", "GuliKitPC05", "GuliKitPC05"),
+            ("1-4", "1234", "567a", "GuliKit\\040DG3", "GuliKit DG3"),
+            ("1-5", "1234", "567b", "GuliKit", "GuliKit"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let usb_root = tmp.path().join("usb");
+            let dev = create_usb_device(
+                &usb_root,
+                &UsbFixture {
+                    dir_name,
+                    vid,
+                    pid,
+                    busnum: "1",
+                    devnum: "9",
+                    devpath: "2",
+                    manufacturer: None,
+                    product: None,
+                    config_value: Some("1"),
+                },
+            );
+            let iface = add_bot_interface(&dev, &format!("{dir_name}:1.0"));
+            let lun = add_scsi_lun(
+                &iface,
+                "host0",
+                "target0:0:0",
+                "0:0:0:0",
+                "Generic",
+                "Flash Disk",
+                "1.00",
+            );
+            let sda1 = lun.join("block/sda/sda1");
+            write_attr(&sda1, "partition", "1");
+            write_attr(&sda1, "ro", "0");
+
+            let mounts_path = write_mounts(
+                tmp.path(),
+                &format!("/dev/sda1 /run/media/mjc/{mount_name} vfat rw 0 0\n"),
+            );
+            let snapshot = discover_at(&usb_root, &mounts_path).unwrap();
+            assert!(snapshot.incomplete.is_empty(), "{:?}", snapshot.incomplete);
+            assert_eq!(
+                snapshot.candidates.len(),
+                1,
+                "expected {expected_label} to match"
+            );
+            let candidate = &snapshot.candidates[0];
+            assert!(candidate.main_volume_candidate);
+            assert!(!candidate.bluetooth_transport_candidate);
+            let mounted = candidate
+                .disks
+                .iter()
+                .find(|disk| !disk.mount.as_os_str().is_empty())
+                .expect("expected a mounted disk entry");
+            assert_eq!(mounted.volume_label.as_deref(), Some(expected_label));
+        }
+
+        // Unrelated USB flash drives must be ignored completely.
+        for unrelated_label in ["BACKUP", "NO\\040NAME", "GuliKitBackup"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let usb_root = tmp.path().join("usb");
+            let dev = create_usb_device(
+                &usb_root,
+                &UsbFixture {
+                    dir_name: "1-6",
+                    vid: "0951",
+                    pid: "1666",
+                    busnum: "1",
+                    devnum: "10",
+                    devpath: "6",
+                    manufacturer: Some("Kingston"),
+                    product: Some("DataTraveler"),
+                    config_value: Some("1"),
+                },
+            );
+            let iface = add_bot_interface(&dev, "1-6:1.0");
+            let lun = add_scsi_lun(
+                &iface,
+                "host0",
+                "target0:0:0",
+                "0:0:0:0",
+                "Kingston",
+                "DataTraveler",
+                "1.00",
+            );
+            write_attr(&lun.join("block/sdb/sdb1"), "partition", "1");
+            let mounts_path = write_mounts(
+                tmp.path(),
+                &format!("/dev/sdb1 /run/media/mjc/{unrelated_label} vfat rw 0 0\n"),
+            );
+            let snapshot = discover_at(&usb_root, &mounts_path).unwrap();
+            assert!(
+                snapshot.candidates.is_empty(),
+                "unrelated volume {unrelated_label} should be rejected"
+            );
+            assert_eq!(snapshot.incomplete, Vec::<String>::new());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guli_disk_storage_identity_matches_even_with_non_standard_usb_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usb_root = tmp.path().join("usb");
+        let dev = create_usb_device(
+            &usb_root,
+            &UsbFixture {
+                dir_name: "1-7",
+                vid: "1234",
+                pid: "abcd",
+                busnum: "1",
+                devnum: "11",
+                devpath: "7",
+                manufacturer: None,
+                product: None,
+                config_value: Some("1"),
+            },
+        );
+        let iface = add_bot_interface(&dev, "1-7:1.0");
+        let lun = add_scsi_lun(
+            &iface,
+            "host0",
+            "target0:0:0",
+            "0:0:0:0",
+            "GULI",
+            "Disk",
+            "1.00",
+        );
+        write_attr(&lun.join("block/sdc/sdc1"), "partition", "1");
+        write_attr(&lun.join("block/sdc/sdc1"), "ro", "0");
+        let mounts_path = write_mounts(
+            tmp.path(),
+            "/dev/sdc1 /run/media/mjc/GuliKit\\040BT vfat rw 0 0\n",
+        );
+        let snapshot = discover_at(&usb_root, &mounts_path).unwrap();
+        assert_eq!(snapshot.incomplete, Vec::<String>::new());
+        assert_eq!(snapshot.candidates.len(), 1);
+        assert!(snapshot.candidates[0].observed_profile);
+        assert!(snapshot.candidates[0].main_volume_candidate);
+        let mounted = snapshot.candidates[0]
+            .disks
+            .iter()
+            .find(|disk| !disk.mount.as_os_str().is_empty())
+            .expect("expected a mounted disk entry");
+        assert_eq!(mounted.volume_label.as_deref(), Some("GuliKit BT"));
     }
 
     #[cfg(unix)]

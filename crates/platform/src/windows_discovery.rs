@@ -8,7 +8,7 @@
 
 use crate::discovery::{
     Disk, NativeCandidate, Snapshot, StorageIdentity, UsbIdentity, fnv1a_64, has_conflicting_model,
-    is_bluetooth_storage_profile,
+    is_bluetooth_storage_profile, is_guli_disk_storage_profile, is_gulikit_update_volume_label,
 };
 use gulikit_core::{
     identity::UsbDeviceObservation,
@@ -244,6 +244,24 @@ pub fn to_usb_observations(observations: &[WindowsDeviceObservation]) -> Vec<Usb
     out
 }
 
+fn classify_windows_storage(storage_devices: &[WindowsStorageDevice]) -> (bool, bool) {
+    let has_guli_disk = storage_devices.iter().any(|storage| {
+        is_guli_disk_storage_profile(&StorageIdentity {
+            entry: 0,
+            vendor: clean_optional(storage.vendor.as_deref()),
+            product: clean_optional(storage.product.as_deref()),
+            revision: clean_optional(storage.revision.as_deref()),
+        })
+    });
+    let has_update_label = storage_devices.iter().any(|storage| {
+        storage.volumes.iter().any(|volume| {
+            clean_optional(volume.label.as_deref())
+                .is_some_and(|label| is_gulikit_update_volume_label(&label))
+        })
+    });
+    (has_guli_disk, has_update_label)
+}
+
 fn inspect_observation(
     obs: &WindowsDeviceObservation,
     candidates: &mut Vec<NativeCandidate>,
@@ -257,13 +275,21 @@ fn inspect_observation(
     if parsed.interface_number.is_some() {
         return;
     }
-    let component = if parsed.usb.matches_update_mode(Component::Main) {
-        Component::Main
+    let known_component = if parsed.usb.matches_update_mode(Component::Main) {
+        Some(Component::Main)
     } else if parsed.usb.matches_update_mode(Component::Bluetooth) {
-        Component::Bluetooth
+        Some(Component::Bluetooth)
     } else {
-        return;
+        None
     };
+
+    let (has_guli_disk, has_update_label) = classify_windows_storage(&obs.storage_devices);
+
+    if known_component.is_none() && !has_guli_disk && !has_update_label {
+        return;
+    }
+
+    let component = known_component.unwrap_or(Component::Main);
 
     for reason in &obs.incomplete_reasons {
         incomplete.push(reason.clone());
@@ -312,8 +338,10 @@ fn inspect_observation(
         obs.product.as_deref(),
         &storage_identities,
     );
-    let observed_profile =
-        component == Component::Main || storage_identities.iter().any(is_bluetooth_storage_profile);
+    let observed_profile = match component {
+        Component::Main => parsed.usb.matches_update_mode(Component::Main) || has_guli_disk,
+        Component::Bluetooth => storage_identities.iter().any(is_bluetooth_storage_profile),
+    };
     let has_bot = obs
         .interfaces
         .iter()
@@ -321,7 +349,11 @@ fn inspect_observation(
         .any(WindowsUsbInterface::is_scsi_bot);
     let bluetooth_transport_candidate =
         component == Component::Bluetooth && (obs.interfaces.is_empty() || has_bot);
-    let main_volume_candidate = mount.is_some();
+    let main_volume_candidate = if known_component.is_none() {
+        has_update_label || (has_guli_disk && mount.is_some())
+    } else {
+        mount.is_some()
+    };
 
     candidates.push(NativeCandidate {
         ancestor,
@@ -368,6 +400,7 @@ fn collect_storage_and_volumes(
                     bsd: storage.device_name.clone(),
                     mount: PathBuf::new(),
                     writable: false,
+                    volume_label: None,
                 });
             }
             continue;
@@ -383,6 +416,7 @@ fn collect_storage_and_volumes(
                 bsd: storage.device_name.clone(),
                 mount: volume.mount_point.clone(),
                 writable: volume.writable && !storage.read_only,
+                volume_label: clean_optional(volume.label.as_deref()),
             });
         }
     }
@@ -921,6 +955,127 @@ mod tests {
         let bt_text = permission_guidance(Component::Bluetooth);
         assert!(bt_text.contains("8087:1024"));
         assert!(bt_text.contains("IOCTL_SCSI_PASS_THROUGH_DIRECT"));
+    }
+
+    #[test]
+    fn non_standard_update_volume_labels_match_while_unrelated_drives_are_ignored() {
+        for label in ["GuliKit", "GuliKit BT", "GuliKitPC05", "GuliKit DG3"] {
+            let obs = WindowsDeviceObservation {
+                instance_id: r"USB\VID_1234&PID_5678\5&AABB&0&2".to_owned(),
+                location_path: Some("PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(2)".to_owned()),
+                session_token: Some("session-label".to_owned()),
+                manufacturer: None,
+                product: None,
+                configured: true,
+                interfaces: vec![WindowsUsbInterface {
+                    class: 0x08,
+                    subclass: 0x06,
+                    protocol: 0x50,
+                }],
+                storage_devices: vec![WindowsStorageDevice {
+                    device_name: r"\\.\PhysicalDrive4".to_owned(),
+                    vendor: Some("Generic".to_owned()),
+                    product: Some("Flash".to_owned()),
+                    revision: Some("1.00".to_owned()),
+                    has_disk_node: true,
+                    read_only: false,
+                    volumes: vec![WindowsLogicalVolume {
+                        mount_point: PathBuf::from(r"F:\"),
+                        fs_type: Some("FAT".to_owned()),
+                        label: Some(label.to_owned()),
+                        writable: true,
+                    }],
+                }],
+                incomplete_reasons: Vec::new(),
+            };
+            let snapshot = build_snapshot(&[obs]);
+            assert!(snapshot.incomplete.is_empty(), "{:?}", snapshot.incomplete);
+            assert_eq!(snapshot.candidates.len(), 1, "expected {label} to match");
+            assert!(snapshot.candidates[0].main_volume_candidate);
+            assert!(!snapshot.candidates[0].bluetooth_transport_candidate);
+            assert_eq!(
+                snapshot.candidates[0].disks[0].volume_label.as_deref(),
+                Some(label)
+            );
+        }
+
+        // Unrelated flash drives (BACKUP, NO NAME, GuliKitBackup) must be ignored.
+        for unrelated_label in ["BACKUP", "NO NAME", "GuliKitBackup"] {
+            let obs = WindowsDeviceObservation {
+                instance_id: r"USB\VID_0951&PID_1666\5&CCDD&0&3".to_owned(),
+                location_path: Some("PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(3)".to_owned()),
+                session_token: Some("session-other".to_owned()),
+                manufacturer: Some("Kingston".to_owned()),
+                product: Some("DataTraveler".to_owned()),
+                configured: true,
+                interfaces: vec![WindowsUsbInterface {
+                    class: 0x08,
+                    subclass: 0x06,
+                    protocol: 0x50,
+                }],
+                storage_devices: vec![WindowsStorageDevice {
+                    device_name: r"\\.\PhysicalDrive5".to_owned(),
+                    vendor: Some("Kingston".to_owned()),
+                    product: Some("DataTraveler".to_owned()),
+                    revision: Some("1.00".to_owned()),
+                    has_disk_node: true,
+                    read_only: false,
+                    volumes: vec![WindowsLogicalVolume {
+                        mount_point: PathBuf::from(r"G:\"),
+                        fs_type: Some("FAT32".to_owned()),
+                        label: Some(unrelated_label.to_owned()),
+                        writable: true,
+                    }],
+                }],
+                incomplete_reasons: Vec::new(),
+            };
+            let snapshot = build_snapshot(&[obs]);
+            assert!(
+                snapshot.candidates.is_empty(),
+                "expected {unrelated_label} to be rejected"
+            );
+            assert_eq!(snapshot.incomplete, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn guli_disk_storage_identity_matches_even_with_non_standard_usb_ids() {
+        let guli_disk = WindowsDeviceObservation {
+            instance_id: r"USB\VID_1234&PID_ABCD\5&EEFF&0&4".to_owned(),
+            location_path: Some("PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(4)".to_owned()),
+            session_token: Some("session-guli".to_owned()),
+            manufacturer: None,
+            product: None,
+            configured: true,
+            interfaces: vec![WindowsUsbInterface {
+                class: 0x08,
+                subclass: 0x06,
+                protocol: 0x50,
+            }],
+            storage_devices: vec![WindowsStorageDevice {
+                device_name: r"\\.\PhysicalDrive6".to_owned(),
+                vendor: Some("GULI ".to_owned()),
+                product: Some("Disk ".to_owned()),
+                revision: Some("1.00".to_owned()),
+                has_disk_node: true,
+                read_only: false,
+                volumes: vec![WindowsLogicalVolume {
+                    mount_point: PathBuf::from(r"H:\"),
+                    fs_type: Some("FAT".to_owned()),
+                    label: Some("GuliKit BT".to_owned()),
+                    writable: true,
+                }],
+            }],
+            incomplete_reasons: Vec::new(),
+        };
+        let snapshot = build_snapshot(&[guli_disk]);
+        assert_eq!(snapshot.candidates.len(), 1);
+        assert!(snapshot.candidates[0].observed_profile);
+        assert!(snapshot.candidates[0].main_volume_candidate);
+        assert_eq!(
+            snapshot.candidates[0].disks[0].volume_label.as_deref(),
+            Some("GuliKit BT")
+        );
     }
 
     #[test]
