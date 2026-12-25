@@ -12,6 +12,10 @@ use std::path::PathBuf;
 const IDENTITY_PROVENANCE: &str = "NS39 target selected; observed update profile";
 
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Request is constructed and dispatched synchronously once per operation; keeping VerifiedPackage inline avoids changing callers."
+)]
 pub enum Request {
     Devices,
     Probe {
@@ -19,6 +23,7 @@ pub enum Request {
         confirm_ns39: bool,
         allow_missing_version_file: bool,
         mass_storage_override: bool,
+        product_id: Option<String>,
     },
     Update {
         archive: PathBuf,
@@ -29,6 +34,7 @@ pub enum Request {
         policy: VersionPolicy,
         allow_missing_version_file: bool,
         mass_storage_override: bool,
+        product_id: Option<String>,
         product_model_code: Option<String>,
     },
     Verify {
@@ -412,6 +418,7 @@ fn execute_frontend(
             policy,
             allow_missing_version_file,
             mass_storage_override,
+            product_id,
             product_model_code,
         } if package.info().component == Component::Main || mass_storage_override => {
             crate::supervision::update(
@@ -426,6 +433,7 @@ fn execute_frontend(
                     receipt_owner,
                     allow_missing_version_file,
                     mass_storage_override,
+                    product_id,
                     product_model_code,
                 },
                 cancelled,
@@ -607,6 +615,7 @@ pub fn execute_raw(
                 confirm_ns39,
                 allow_missing_version_file: false,
                 mass_storage_override: false,
+                product_id: _,
             } => {
                 if cancelled() {
                     return Err("Cancelled before device inspection".into());

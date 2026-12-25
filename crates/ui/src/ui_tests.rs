@@ -1134,7 +1134,7 @@ fn both_component_flows_show_their_own_restart_procedure() {
     assert_eq!(demo.app.ui.get_state().page, Page::Restart);
     element(
         &demo.app.ui,
-        "Power the controller off and turn it on normally",
+        "Power the controller off and turn it on normally, then power it off again",
     );
     element(&demo.app.ui, "Settings button (gear)");
 }
@@ -1785,7 +1785,12 @@ fn every_product_completes_the_simulated_update_without_leaving_the_window() {
         inside_window(&demo.app.ui, &element(&demo.app.ui, &update));
         demo.click(&update);
         assert_eq!(demo.app.ui.get_state().page, Page::Restart);
-        above_actions(&demo.app.ui, "Then choose Check version.", product.id);
+        let expected_hint = if product.id == "ns35" {
+            "The vendor dock updater polls the version automatically over USB EP0."
+        } else {
+            "Then choose Check version."
+        };
+        above_actions(&demo.app.ui, expected_hint, product.id);
         let notice = demo.app.ui.get_state().notice;
         above_actions(&demo.app.ui, &notice, product.id);
         demo.click("Check version");

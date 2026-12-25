@@ -35,6 +35,7 @@ pub struct MainUpdate {
     pub receipt_owner: Option<gulikit_platform::journal::ReceiptOwner>,
     pub allow_missing_version_file: bool,
     pub mass_storage_override: bool,
+    pub product_id: Option<String>,
     pub product_model_code: Option<String>,
 }
 
@@ -52,6 +53,8 @@ struct WorkerRequest {
     allow_missing_version_file: bool,
     #[serde(default)]
     mass_storage_override: bool,
+    #[serde(default)]
+    product_id: Option<String>,
     #[serde(default)]
     product_model_code: Option<String>,
 }
@@ -85,6 +88,7 @@ pub fn update(
             .map(gulikit_platform::journal::ReceiptOwner::uid),
         allow_missing_version_file: request.allow_missing_version_file,
         mass_storage_override: request.mass_storage_override,
+        product_id: request.product_id,
         product_model_code: request.product_model_code,
     };
     let response = gulikit_platform::main_worker::run_with_progress(
@@ -198,6 +202,7 @@ fn worker(channel: &mut Channel) -> Result<(), ApplicationError> {
         policy: request.policy,
         allow_missing_version_file: request.allow_missing_version_file,
         mass_storage_override: request.mass_storage_override,
+        product_id: request.product_id,
         product_model_code: request.product_model_code,
     };
     let value = updater::execute_main_worker(

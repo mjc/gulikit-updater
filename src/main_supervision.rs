@@ -43,6 +43,7 @@ pub fn update(command: Command) -> Result<Value, AppError> {
             receipt_owner: None,
             allow_missing_version_file: false,
             mass_storage_override: false,
+            product_id: None,
             product_model_code: None,
         },
         &mut || cancelled.load(Ordering::Acquire),

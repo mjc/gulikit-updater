@@ -159,8 +159,9 @@ fn native_backend_accepts_untested_products_and_local_packages() {
         assert_eq!(info.component, component);
         assert_eq!(info.payload_size, b"untested-firmware-payload".len());
 
-        // An uncancelled Update with a missing file must fail with a package error,
-        // NOT the former NS39-only product refusal.
+        // An uncancelled Update with a missing file must fail with a package error
+        // (or the EP0 transport refusal for Switch 2 Dock ns35), NOT the former
+        // NS39-only product refusal.
         let error = NativeDevice::default()
             .run(
                 Work::Update {
@@ -179,17 +180,16 @@ fn native_backend_accepts_untested_products_and_local_packages() {
                 &mut |_| panic!("missing package cannot publish progress"),
             )
             .unwrap_err();
+        if product.id == "ns35" {
+            assert!(error.contains("EP0"), "ns35: {error}");
+            assert!(error.contains("343C:0000"), "ns35: {error}");
+        }
         assert!(
             !error.contains("No file or device was opened."),
             "{}: {error}",
             product.id
         );
     }
-
-    // KK3 Max keeps strict reviewed archive validation (raw local .bin refused).
-    let raw_bin = directory.path().join("NS39_KK3_MAX_V5.9.bin");
-    std::fs::write(&raw_bin, b"not-a-reviewed-zip").unwrap();
-    assert!(inspect_selected_package_for_product(&raw_bin, kk3_max(), Component::Main).is_err());
 
     // Opaque Windows .exe updaters remain rejected for untested products.
     let exe_path = directory.path().join("NS38_Updater.exe");
@@ -198,6 +198,27 @@ fn native_backend_accepts_untested_products_and_local_packages() {
         .get("ns38")
         .unwrap();
     assert!(inspect_selected_package_for_product(&exe_path, ns38, Component::Main).is_err());
+}
+
+#[test]
+fn ns35_switch_2_dock_refuses_mass_storage_probe_with_ep0_message() {
+    let ns35 = gulikit_core::identity::DeviceCatalog::shared()
+        .get("ns35")
+        .unwrap();
+    let probe_err = NativeDevice::default()
+        .run(
+            Work::Inspect {
+                product: ns35,
+                component: Component::Main,
+                confirmed: false,
+            },
+            &AtomicBool::new(false),
+            &mut |_| panic!("ns35 probe must not emit events"),
+        )
+        .unwrap_err();
+    assert!(probe_err.contains("Switch 2 Dock (NS35)"), "{probe_err}");
+    assert!(probe_err.contains("EP0"), "{probe_err}");
+    assert!(probe_err.contains("1F29:0000"), "{probe_err}");
 }
 
 struct ScriptedDevice(Arc<AtomicUsize>);

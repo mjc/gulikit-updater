@@ -20,6 +20,7 @@ fn request(command: Command, package: Option<VerifiedPackage>) -> Result<Request
             confirm_ns39,
             allow_missing_version_file: false,
             mass_storage_override: false,
+            product_id: None,
         }),
         Command::Update {
             path,
@@ -43,6 +44,7 @@ fn request(command: Command, package: Option<VerifiedPackage>) -> Result<Request
             },
             allow_missing_version_file: false,
             mass_storage_override: false,
+            product_id: None,
             product_model_code: None,
         }),
         Command::Verify {

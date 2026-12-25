@@ -3,7 +3,7 @@
 use gulikit_core::{
     identity::{
         CatalogEntry, ComponentSpec, ConnectionMode, DeviceCatalog, DeviceIdentification,
-        IdentificationReport, ProductCategory,
+        IdentificationReport, PostFlashBehavior, ProductCategory,
     },
     package::Component,
     profile::ComponentKind,
@@ -167,27 +167,64 @@ pub fn entry_steps(spec: &ComponentSpec) -> Vec<Step> {
         .collect()
 }
 
-/// Steps after a transfer: one normal start, then update mode again for readback.
+/// Steps after a transfer, driven directly by [`ComponentSpec::post_flash`].
 #[must_use]
 pub fn restart_steps(product: Product, spec: &ComponentSpec) -> Vec<Step> {
-    let normal_start = match (product.category, &spec.component) {
-        (ProductCategory::Controller, ComponentKind::Bluetooth) => {
-            "Power the controller off and turn it on normally"
+    match spec.post_flash {
+        PostFlashBehavior::NormalBootBeforeVerify => {
+            let normal_start = match product.category {
+                ProductCategory::Controller => {
+                    "Turn it on normally once, on USB power if the battery is low"
+                }
+                ProductCategory::Adapter | ProductCategory::Dock => {
+                    "Unplug the device, then connect it normally once"
+                }
+            };
+            std::iter::once(Step {
+                icon: StepIcon::Power,
+                second_icon: None,
+                text: normal_start.into(),
+            })
+            .chain(entry_steps(spec))
+            .collect()
         }
-        (ProductCategory::Controller, _) => {
-            "Turn it on normally once, on USB power if the battery is low"
-        }
-        (ProductCategory::Adapter | ProductCategory::Dock, _) => {
-            "Unplug the device, then connect it normally once"
-        }
+        PostFlashBehavior::AutoDisconnectOnly => std::iter::once(Step {
+            icon: StepIcon::Power,
+            second_icon: None,
+            text: "Wait for the device to disconnect or reboot automatically".into(),
+        })
+        .chain(entry_steps(spec))
+        .collect(),
+        PostFlashBehavior::PowerCycleAndReenter => std::iter::once(Step {
+            icon: StepIcon::Power,
+            second_icon: None,
+            text: "Power the controller off and turn it on normally, then power it off again"
+                .into(),
+        })
+        .chain(entry_steps(spec))
+        .collect(),
+        PostFlashBehavior::VendorControlOnly => vec![Step {
+            icon: StepIcon::Cable,
+            second_icon: None,
+            text: "Keep the rear AC ADAPTER USB-C cable connected while the dock restarts over USB EP0 control transfers and polls its version automatically".into(),
+        }],
+    }
+}
+
+/// Device guide and post-update notes for a component, including calibration guidance.
+#[must_use]
+pub fn component_notes(product: Product, spec: &ComponentSpec) -> String {
+    let base = if is_hardware_verified(product) {
+        ""
+    } else {
+        spec.update_notes
     };
-    std::iter::once(Step {
-        icon: StepIcon::Power,
-        second_icon: None,
-        text: normal_start.into(),
-    })
-    .chain(entry_steps(spec))
-    .collect()
+    match (base.is_empty(), spec.post_update_calibration) {
+        (true, None) => String::new(),
+        (false, None) => base.to_owned(),
+        (true, Some(calibration)) => format!("Post-update calibration: {calibration}."),
+        (false, Some(calibration)) => format!("{base} Post-update calibration: {calibration}."),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -562,5 +599,48 @@ mod tests {
         assert_ne!(browser.message(), "");
         browser.accept_scan(ScanOutcome::Report(usb_sample(UsbSample::TwoDevices)));
         assert!(browser.opened().is_none(), "a replug needs a new choice");
+    }
+
+    #[test]
+    fn restart_steps_and_calibration_notes_follow_component_spec() {
+        let catalog = DeviceCatalog::shared();
+
+        let ns39_main = catalog.get("ns39").unwrap();
+        let ns39_main_spec = component_spec(ns39_main, Component::Main).unwrap();
+        let steps = restart_steps(ns39_main, ns39_main_spec);
+        assert!(steps[0].text.contains("normally once"));
+        assert!(
+            component_notes(ns39_main, ns39_main_spec)
+                .contains("L + R + D-pad Left + A for 6 seconds")
+        );
+
+        let es = catalog.get("es").unwrap();
+        let es_spec = component_spec(es, Component::Main).unwrap();
+        assert!(component_notes(es, es_spec).contains("L + R + D-pad Left + B for 6 seconds"));
+
+        for id in ["pc05", "kingkong-2"] {
+            let product = catalog.get(id).unwrap();
+            let spec = component_spec(product, Component::Main).unwrap();
+            let steps = restart_steps(product, spec);
+            assert!(steps[0].text.contains("automatically"), "{id}: {steps:?}");
+            assert!(!steps[0].text.contains("normally once"), "{id}: {steps:?}");
+        }
+
+        let ns68 = catalog.get("ns68").unwrap();
+        let ns68_bt = component_spec(ns68, Component::Bluetooth).unwrap();
+        let bt_steps = restart_steps(ns68, ns68_bt);
+        assert!(bt_steps[0].text.contains("automatically"));
+        assert!(!bt_steps[0].text.contains("normally once"));
+
+        let ns39_bt = component_spec(ns39_main, Component::Bluetooth).unwrap();
+        let scsi_steps = restart_steps(ns39_main, ns39_bt);
+        assert!(scsi_steps[0].text.contains("power it off again"));
+
+        let ns35 = catalog.get("ns35").unwrap();
+        let ns35_spec = component_spec(ns35, Component::Main).unwrap();
+        let dock_steps = restart_steps(ns35, ns35_spec);
+        assert_eq!(dock_steps.len(), 1);
+        assert!(dock_steps[0].text.contains("EP0"));
+        assert!(dock_steps[0].text.contains("automatically"));
     }
 }

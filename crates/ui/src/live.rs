@@ -4,7 +4,7 @@ use crate::{
     products::{self, Product},
 };
 use gulikit_core::{
-    identity::ProductCategory,
+    identity::{ProductCategory, UpdateTransport},
     package::{Component, Model, PackageInfo},
     update::{Outcome, Progress, verify_restart},
     version::{VersionDecision, VersionPolicy},
@@ -207,6 +207,8 @@ pub struct LiveApp {
     phase: Phase,
     pending: Option<Job>,
     last_auto_detected: Option<DetectedController>,
+    known_main_version: Option<String>,
+    prerequisite_notice: Option<String>,
     log: Vec<String>,
 }
 
@@ -230,8 +232,18 @@ impl LiveApp {
             },
             pending: None,
             last_auto_detected: None,
+            known_main_version: None,
+            prerequisite_notice: None,
             log: vec![],
         }
+    }
+
+    fn sync_prerequisite_notice(&mut self) {
+        self.prerequisite_notice =
+            products::component_spec(self.product, self.component).and_then(|spec| {
+                spec.check_prerequisite_main_version(self.known_main_version.as_deref())
+                    .err()
+            });
     }
 
     #[must_use]
@@ -439,6 +451,7 @@ impl LiveApp {
             notice: String::new(),
             warning: false,
         };
+        self.sync_prerequisite_notice();
         None
     }
 
@@ -611,6 +624,7 @@ impl LiveApp {
 
     fn can_override_policy(&self) -> bool {
         self.pending.is_none()
+            && self.prerequisite_notice.is_none()
             && matches!(
                 &self.phase,
                 Phase::Connected {
@@ -633,7 +647,7 @@ impl LiveApp {
 
     fn transport_component(&self) -> Component {
         if products::component_spec(self.product, self.component)
-            .is_some_and(|spec| spec.expected_volume_label.is_some())
+            .is_some_and(|spec| spec.transport == UpdateTransport::MassStorageVolume)
         {
             Component::Main
         } else {
@@ -685,6 +699,7 @@ impl LiveApp {
         let decision_ok = self.selected_decision(*policy) == Some(VersionDecision::Eligible)
             || self.is_untested_uncomparable();
         self.pending.is_none()
+            && self.prerequisite_notice.is_none()
             && device.inspection.cleanup_errors.is_empty()
             && package.info.model == Model::Kk3Max
             && package.info.component == self.component
@@ -1085,6 +1100,10 @@ impl LiveApp {
             };
             return;
         }
+        if inspection.component == Component::Main {
+            self.known_main_version = Some(inspection.installed_version.clone());
+        }
+        self.sync_prerequisite_notice();
         self.phase = Phase::Connected {
             device: ConnectedDevice {
                 attachment,
@@ -1269,7 +1288,7 @@ impl LiveApp {
             return false;
         };
         let transport = if products::component_spec(self.product, receipt.identity.component)
-            .is_some_and(|spec| spec.expected_volume_label.is_some())
+            .is_some_and(|spec| spec.transport == UpdateTransport::MassStorageVolume)
         {
             Component::Main
         } else {
@@ -1303,6 +1322,10 @@ impl LiveApp {
         let raw_notice = operation_notice(result.transfer.error, &result.transfer.cleanup_errors);
         if verified {
             if let Some(observation) = result.verification {
+                if observation.component == Component::Main {
+                    self.known_main_version = Some(observation.version.clone());
+                    self.sync_prerequisite_notice();
+                }
                 self.phase = Phase::Verified {
                     version: observation.version,
                 };
@@ -1485,7 +1508,15 @@ impl LiveApp {
             Phase::RecoveryHold { block, .. } => (block.message(), true),
             Phase::Disconnected {
                 notice, warning, ..
-            } => (notice.as_str(), *warning),
+            } => {
+                if !notice.is_empty() && *warning {
+                    (notice.as_str(), true)
+                } else if let Some(prereq) = self.prerequisite_notice.as_deref() {
+                    (prereq, true)
+                } else {
+                    (notice.as_str(), *warning)
+                }
+            }
             Phase::Connected {
                 package,
                 policy,
@@ -1493,7 +1524,11 @@ impl LiveApp {
                 warning,
                 ..
             } => {
-                if !notice.is_empty() {
+                if !notice.is_empty() && *warning {
+                    (notice.as_str(), true)
+                } else if let Some(prereq) = self.prerequisite_notice.as_deref() {
+                    (prereq, true)
+                } else if !notice.is_empty() {
                     (notice.as_str(), *warning)
                 } else if package.is_none() {
                     (
@@ -1817,5 +1852,99 @@ mod host_error_tests {
             Host::MacOs,
         );
         assert_eq!(mac, "Permission denied");
+    }
+
+    fn fake_inspection(component: Component, version: &str) -> Inspection {
+        Inspection {
+            component,
+            installed_version: version.into(),
+            decision: VersionDecision::Unknown,
+            raw_version_bytes: vec![],
+            qualified_bot_lun: None,
+            cleanup_errors: vec![],
+            target: gulikit_platform::discovery::NativeCandidate {
+                ancestor: 1,
+                generation: 1,
+                main_volume_candidate: true,
+                bluetooth_transport_candidate: true,
+                observed_profile: true,
+                conflicting_model: false,
+                usb: Some(gulikit_platform::discovery::UsbIdentity::for_update_mode(
+                    component,
+                )),
+                storage_identities: vec![],
+                disks: vec![],
+                mount: None,
+            },
+            identity_provenance: "test",
+        }
+    }
+
+    fn inspect_and_select_bt(app: &mut LiveApp, id: &str) {
+        app.connect().unwrap();
+        app.accept(Event::Inspected(fake_inspection(
+            Component::Bluetooth,
+            "1.10",
+        )));
+        app.choose_package().unwrap();
+        app.accept(Event::Package {
+            path: format!("{id}_BT_V1.19.bin").into(),
+            info: PackageInfo {
+                model: Model::Kk3Max,
+                product_id: Some(id.into()),
+                component: Component::Bluetooth,
+                version: "1.19".into(),
+                payload_size: 1024,
+                payload_sha256: "a".repeat(64),
+                archive_sha256: "b".repeat(64),
+                source_url: "local://untested".into(),
+                member: format!("{id}_BT_V1.19.bin"),
+                archive_selection: None,
+            },
+        });
+    }
+
+    #[test]
+    fn bluetooth_prerequisite_main_version_blocks_update_when_too_old() {
+        for id in ["kingkong-2", "kingkong-2-pro", "zen-pro"] {
+            let product = gulikit_core::identity::DeviceCatalog::shared()
+                .get(id)
+                .unwrap();
+            let mut app = LiveApp::for_product(product);
+            app.connect().unwrap();
+            app.accept(Event::Inspected(fake_inspection(Component::Main, "3.5")));
+            app.select_component(Component::Bluetooth);
+            assert!(app.view().warning, "{id}");
+            assert!(
+                app.view().notice.contains("V3.6"),
+                "{id}: {}",
+                app.view().notice
+            );
+
+            inspect_and_select_bt(&mut app, id);
+            assert!(
+                !app.can_update(),
+                "{id} must block BT update when Main < 3.6"
+            );
+            assert!(app.start().is_none(), "{id}");
+            assert!(app.view().warning, "{id}");
+            assert!(
+                app.view().notice.contains("V3.6"),
+                "{id}: {}",
+                app.view().notice
+            );
+
+            // Updating/re-inspecting Main to >= 3.6 clears the prerequisite block.
+            app.select_component(Component::Main);
+            app.connect().unwrap();
+            app.accept(Event::Inspected(fake_inspection(Component::Main, "3.6")));
+            app.select_component(Component::Bluetooth);
+            assert!(!app.view().warning, "{id}");
+            inspect_and_select_bt(&mut app, id);
+            assert!(
+                app.can_update(),
+                "{id} should allow BT update when Main >= 3.6"
+            );
+        }
     }
 }

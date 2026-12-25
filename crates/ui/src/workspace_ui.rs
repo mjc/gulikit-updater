@@ -185,9 +185,15 @@ pub(super) fn product_view(
         .into(),
         entry: steps(spec.map_or_else(Vec::new, products::entry_steps)),
         restart: steps(spec.map_or_else(Vec::new, |spec| products::restart_steps(product, spec))),
-        restart_hint: match access {
-            DeviceAccess::Automatic => "The updater then reads the new version automatically.",
-            DeviceAccess::OnRequest => "Then choose Check version.",
+        restart_hint: if spec.is_some_and(|spec| {
+            spec.post_flash == gulikit_core::identity::PostFlashBehavior::VendorControlOnly
+        }) {
+            "The vendor dock updater polls the version automatically over USB EP0."
+        } else {
+            match access {
+                DeviceAccess::Automatic => "The updater then reads the new version automatically.",
+                DeviceAccess::OnRequest => "Then choose Check version.",
+            }
         }
         .into(),
         usb_status: browser.usb_status(product).into(),
@@ -201,8 +207,9 @@ pub(super) fn product_view(
             title: products::component_title(&spec.component).into(),
             steps: steps(products::entry_steps(spec)),
             volume: spec.expected_volume_label.unwrap_or_default().into(),
-            // The updater performs these copy steps itself for the verified product.
-            notes: if verified { "" } else { spec.update_notes }.into(),
+            // The updater performs copy steps itself for the verified product,
+            // while still surfacing any documented post-update calibration combo.
+            notes: products::component_notes(product, spec).into(),
         })),
         usb: model(product.usb_evidence.iter().map(|pattern| UsbPattern {
             id: slint::format!("{}", pattern.usb),

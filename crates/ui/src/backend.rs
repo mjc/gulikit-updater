@@ -245,10 +245,34 @@ fn auto_record_path(initial_directory: Option<&Path>, kind: &str) -> Result<Path
     Err("Could not allocate a unique host operation record path.".into())
 }
 
-fn is_mass_storage_override(product: Product, component: Component) -> bool {
-    component == Component::Bluetooth
-        && products::component_spec(product, component)
-            .is_some_and(|spec| spec.expected_volume_label.is_some())
+fn vendor_usb_control_error(product: Product) -> String {
+    format!(
+        "{} uses USB EP0 control transfers (343C:0000 / 1F29:0000), not a mass-storage drive or Bluetooth SCSI updater. Mass-storage probing and flashing are refused so a connected GuliKit controller drive is never touched. Use the vendor dock updater instead.",
+        product.display_name
+    )
+}
+
+fn resolve_transport(
+    product: Product,
+    component: Component,
+) -> Result<(&'static gulikit_core::identity::ComponentSpec, bool, bool), String> {
+    let spec = products::component_spec(product, component).ok_or_else(|| {
+        format!(
+            "{} has no {component} firmware component.",
+            product.display_name
+        )
+    })?;
+    match spec.transport {
+        gulikit_core::identity::UpdateTransport::VendorUsbControl => {
+            Err(vendor_usb_control_error(product))
+        }
+        gulikit_core::identity::UpdateTransport::MassStorageVolume => Ok((
+            spec,
+            spec.allows_missing_version_file(),
+            component == Component::Bluetooth,
+        )),
+        gulikit_core::identity::UpdateTransport::VendorScsiBot => Ok((spec, false, false)),
+    }
 }
 
 fn run_native(
@@ -269,14 +293,16 @@ fn run_native(
             component,
             confirmed: _,
         } => {
-            let allow_missing_version_file = product != products::kk3_max();
-            let mass_storage_override = is_mass_storage_override(product, component);
+            let (_spec, allow_missing_version_file, mass_storage_override) =
+                resolve_transport(product, component)?;
+            let confirm_ns39 = !products::is_hardware_verified(product);
             match perform(
                 Request::Probe {
                     component,
-                    confirm_ns39: allow_missing_version_file,
+                    confirm_ns39,
                     allow_missing_version_file,
                     mass_storage_override,
+                    product_id: Some(product.id.to_owned()),
                 },
                 cancelled,
                 emit,
@@ -345,7 +371,10 @@ struct SelectedUpdate {
     policy: gulikit_core::version::VersionPolicy,
 }
 
-fn prepare_selected_update(selection: &SelectedUpdate) -> Result<VerifiedPackage, String> {
+fn prepare_selected_update(
+    selection: &SelectedUpdate,
+    spec: &gulikit_core::identity::ComponentSpec,
+) -> Result<VerifiedPackage, String> {
     if !selection.confirmed {
         return Err("Inspect the controller before updating.".into());
     }
@@ -369,6 +398,7 @@ fn prepare_selected_update(selection: &SelectedUpdate) -> Result<VerifiedPackage
     if package.info() != &selection.expected {
         return Err("Firmware package changed since selection. Select and review it again.".into());
     }
+    spec.check_firmware_filename(&selection.expected.member)?;
     Ok(package)
 }
 
@@ -382,26 +412,27 @@ fn update_selected(
     if cancelled.load(Ordering::Acquire) {
         return Ok(Event::Cancelled);
     }
-    let package = prepare_selected_update(&selection)?;
+    let (spec, allow_missing_version_file, mass_storage_override) =
+        resolve_transport(selection.product, selection.expected.component)?;
+    let package = prepare_selected_update(&selection, spec)?;
     let Some(record) = choose_record()? else {
         return Ok(Event::Cancelled);
     };
     if cancelled.load(Ordering::Acquire) {
         return Ok(Event::Cancelled);
     }
-    let allow_missing_version_file = selection.product != products::kk3_max();
-    let mass_storage_override =
-        is_mass_storage_override(selection.product, selection.expected.component);
+    let confirm_ns39 = !products::is_hardware_verified(selection.product);
     let reply = perform(
         Request::Update {
             archive: selection.path,
             package,
-            confirm_ns39: allow_missing_version_file,
+            confirm_ns39,
             record: record.clone(),
             expected_attachment: Some(selection.attachment),
             policy: selection.policy,
             allow_missing_version_file,
             mass_storage_override,
+            product_id: Some(selection.product.id.to_owned()),
             product_model_code: selection.product.model_code.map(str::to_owned),
         },
         cancelled,
@@ -689,5 +720,147 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(first.extension().and_then(|e| e.to_str()), Some("jsonl"));
         assert_eq!(second.extension().and_then(|e| e.to_str()), Some("jsonl"));
+    }
+
+    #[test]
+    fn run_native_derives_transport_flags_from_component_spec_and_refuses_ns35() {
+        let catalog = gulikit_core::identity::DeviceCatalog::shared();
+        let ns35 = catalog.get("ns35").unwrap();
+        let err = run_native(
+            Work::Inspect {
+                product: ns35,
+                component: Component::Main,
+                confirmed: false,
+            },
+            &AtomicBool::new(false),
+            &mut |_| {},
+            None,
+            &mut |_, _, _| panic!("ns35 must never dispatch mass-storage probe"),
+        )
+        .unwrap_err();
+        assert!(err.contains("Switch 2 Dock (NS35)"), "{err}");
+        assert!(err.contains("EP0"), "{err}");
+        assert!(err.contains("343C:0000"), "{err}");
+        assert!(err.contains("1F29:0000"), "{err}");
+
+        let target = gulikit_platform::discovery::NativeCandidate {
+            ancestor: 1,
+            generation: 1,
+            main_volume_candidate: true,
+            bluetooth_transport_candidate: false,
+            observed_profile: true,
+            conflicting_model: false,
+            usb: None,
+            storage_identities: vec![],
+            disks: vec![],
+            mount: None,
+        };
+        for (id, component, exp_confirm, exp_allow_missing, exp_msc_override) in [
+            ("ns39", Component::Main, false, false, false),
+            ("ns39", Component::Bluetooth, false, false, false),
+            ("ns68", Component::Bluetooth, true, true, true),
+            ("ns38", Component::Bluetooth, true, false, false),
+            ("es", Component::Main, true, true, false),
+        ] {
+            let product = catalog.get(id).unwrap();
+            let event = run_native(
+                Work::Inspect {
+                    product,
+                    component,
+                    confirmed: false,
+                },
+                &AtomicBool::new(false),
+                &mut |_| {},
+                None,
+                &mut |request, _, _| {
+                    let Request::Probe {
+                        component: actual_component,
+                        confirm_ns39,
+                        allow_missing_version_file,
+                        mass_storage_override,
+                        product_id,
+                    } = request
+                    else {
+                        panic!("expected Probe");
+                    };
+                    assert_eq!(actual_component, component, "{id}");
+                    assert_eq!(confirm_ns39, exp_confirm, "{id}");
+                    assert_eq!(allow_missing_version_file, exp_allow_missing, "{id}");
+                    assert_eq!(mass_storage_override, exp_msc_override, "{id}");
+                    assert_eq!(product_id.as_deref(), Some(id));
+                    Ok(Reply::Inspection(updater::Inspection {
+                        component,
+                        installed_version: "unknown".into(),
+                        decision: gulikit_core::version::VersionDecision::Unknown,
+                        raw_version_bytes: vec![],
+                        qualified_bot_lun: None,
+                        cleanup_errors: vec![],
+                        target: target.clone(),
+                        identity_provenance: "test",
+                    }))
+                },
+            )
+            .unwrap();
+            assert!(matches!(event, Event::Inspected(_)), "{id}");
+        }
+    }
+
+    #[test]
+    fn prepare_selected_update_enforces_component_filename_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let es = gulikit_core::identity::DeviceCatalog::shared()
+            .get("es")
+            .unwrap();
+        let wrong_path = dir.path().join("ES_PRO_V4.6.bin");
+        std::fs::write(&wrong_path, b"payload").unwrap();
+        let err =
+            inspect_selected_package_for_product(&wrong_path, es, Component::Main).unwrap_err();
+        assert!(err.contains("es pro"), "{err}");
+
+        let ok_path = dir.path().join("ES_V4.6.bin");
+        std::fs::write(&ok_path, b"payload").unwrap();
+        let Event::Package { info, .. } =
+            inspect_selected_package_for_product(&ok_path, es, Component::Main).unwrap()
+        else {
+            panic!("expected Package");
+        };
+        let spec = products::component_spec(es, Component::Main).unwrap();
+        assert!(
+            prepare_selected_update(
+                &SelectedUpdate {
+                    product: es,
+                    path: ok_path,
+                    expected: info.clone(),
+                    attachment: updater::Attachment {
+                        ancestor: 1,
+                        generation: 1,
+                    },
+                    confirmed: true,
+                    policy: gulikit_core::version::VersionPolicy::UpgradeOnly,
+                },
+                spec,
+            )
+            .is_ok()
+        );
+
+        let err = prepare_selected_update(
+            &SelectedUpdate {
+                product: es,
+                path: wrong_path,
+                expected: PackageInfo {
+                    member: "ES_PRO_V4.6.bin".into(),
+                    ..info
+                },
+                attachment: updater::Attachment {
+                    ancestor: 1,
+                    generation: 1,
+                },
+                confirmed: true,
+                policy: gulikit_core::version::VersionPolicy::UpgradeOnly,
+            },
+            spec,
+        )
+        .unwrap_err();
+        assert!(err.contains("es pro"), "{err}");
     }
 }
