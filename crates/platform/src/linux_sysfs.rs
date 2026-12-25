@@ -7,11 +7,21 @@ use crate::discovery::{
     Disk, NativeCandidate, Snapshot, StorageIdentity, UsbIdentity, fnv1a_64, has_conflicting_model,
     is_bluetooth_storage_profile, is_guli_disk_storage_profile, is_gulikit_update_volume_label,
 };
-use gulikit_core::{identity::UsbDeviceObservation, package::Component, profile::UsbId};
+use gulikit_core::{
+    device::Discovery,
+    identity::UsbDeviceObservation,
+    ns35::{NS35_BOOTLOADER_VID_PID, NS35_NORMAL_VID_PID, Ns35IoErrorKind},
+    package::Component,
+    profile::UsbId,
+    scsi::decode_sense,
+    update::CompletionObservation,
+};
 use std::{
+    ffi::c_void,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Default Linux sysfs USB device directory.
@@ -325,20 +335,715 @@ pub const fn permission_guidance(component: Component) -> &'static str {
         Component::Main => {
             "Main update mode (34d3:1100) writes firmware to the controller's mounted FAT volume. \
 Run the updater as your normal desktop user with a writable user mount rather than as root. \
-For least-privilege local session access via udev (for example /etc/udev/rules.d/70-gulikit-updater.rules):\n\
+For least-privilege local session access via udev (for example contrib/linux/70-gulikit-updater.rules \
+installed to /etc/udev/rules.d/70-gulikit-updater.rules):\n\
 SUBSYSTEM==\"usb\", ATTR{idVendor}==\"34d3\", ATTR{idProduct}==\"1100\", TAG+=\"uaccess\"\n\
 SUBSYSTEM==\"usb\", ATTR{idVendor}==\"8087\", ATTR{idProduct}==\"1024\", TAG+=\"uaccess\"\n\
 Then reload rules with `sudo udevadm control --reload-rules && sudo udevadm trigger` and reconnect the controller."
         }
         Component::Bluetooth => {
-            "Bluetooth update mode (8087:1024) requires user read/write access to the USB device node \
-without running the updater as root or using world-writable permissions. \
-Add least-privilege udev rules using uaccess (for example /etc/udev/rules.d/70-gulikit-updater.rules):\n\
+            "Bluetooth update mode (8087:1024) requires user read/write access to the SCSI generic (/dev/sg*) \
+and USB device nodes without running the updater as root or using world-writable permissions. \
+Install contrib/linux/70-gulikit-updater.rules to /etc/udev/rules.d/70-gulikit-updater.rules using uaccess:\n\
 SUBSYSTEM==\"usb\", ATTR{idVendor}==\"34d3\", ATTR{idProduct}==\"1100\", TAG+=\"uaccess\"\n\
 SUBSYSTEM==\"usb\", ATTR{idVendor}==\"8087\", ATTR{idProduct}==\"1024\", TAG+=\"uaccess\"\n\
 Then reload rules with `sudo udevadm control --reload-rules && sudo udevadm trigger` and reconnect the controller."
         }
     }
+}
+
+/// Least-privilege Linux `udev` setup guidance for `NS35` Switch 2 Dock USB EP0 access.
+#[must_use]
+pub const fn ns35_permission_guidance() -> &'static str {
+    "NS35 Switch 2 Dock update mode (343c:0000 or 1f29:0000) requires user read/write access to \
+/dev/bus/usb/BBB/DDD without running the updater as root or using world-writable permissions. \
+Add least-privilege uaccess rules in contrib/linux/70-gulikit-updater.rules (installed to \
+/etc/udev/rules.d/70-gulikit-updater.rules):\n\
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"343c\", ATTR{idProduct}==\"0000\", TAG+=\"uaccess\"\n\
+SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1f29\", ATTR{idProduct}==\"0000\", TAG+=\"uaccess\"\n\
+Then reload rules with `sudo udevadm control --reload-rules && sudo udevadm trigger` and reconnect the dock."
+}
+
+/// Guidance shown when a Bluetooth update device has no correlated `/dev/sg*` node.
+#[must_use]
+pub const fn scsi_generic_missing_guidance() -> &'static str {
+    "No SCSI generic node (/dev/sg*) was found for the selected Bluetooth update device. \
+Ensure the Linux `sg` kernel module is loaded (`sudo modprobe sg`), verify udev rules from \
+contrib/linux/70-gulikit-updater.rules are installed to /etc/udev/rules.d/70-gulikit-updater.rules, \
+and reconnect the controller."
+}
+
+/// Read-only discovery record for a Linux Switch 2 Dock (`NS35`) matching
+/// `(0x343C, 0x0000)` (normal app) or `(0x1F29, 0x0000)` (bootloader).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct LinuxNs35Candidate {
+    pub entry_id: u64,
+    pub vendor: u16,
+    pub product: u16,
+    pub bus_num: u8,
+    pub dev_num: u8,
+    pub dev_path: PathBuf,
+    #[serde(default)]
+    pub product_string: Option<String>,
+}
+
+impl LinuxNs35Candidate {
+    /// Convert this NS35 discovery record into a [`NativeCandidate`] for UI and
+    /// receipt compatibility without marking it as a mass-storage or Bluetooth target.
+    #[must_use]
+    pub fn to_native_candidate(&self) -> NativeCandidate {
+        NativeCandidate {
+            ancestor: self.entry_id,
+            generation: self.entry_id,
+            main_volume_candidate: false,
+            bluetooth_transport_candidate: false,
+            observed_profile: true,
+            conflicting_model: false,
+            usb: Some(UsbIdentity {
+                vendor: self.vendor,
+                product: self.product,
+            }),
+            storage_identities: Vec::new(),
+            disks: Vec::new(),
+            mount: None,
+        }
+    }
+}
+
+/// Enumerate connected Linux USB devices matching NS35 normal (`343C:0000`) or
+/// bootloader (`1F29:0000`) IDs from `/sys/bus/usb/devices`.
+///
+/// # Errors
+///
+/// Returns an error if `/sys/bus/usb/devices` cannot be enumerated or a matching
+/// NS35 device lacks valid `busnum`/`devnum` attributes.
+pub fn discover_ns35() -> Result<Vec<LinuxNs35Candidate>, String> {
+    discover_ns35_at(Path::new(DEFAULT_USB_SYSFS_ROOT))
+}
+
+/// Enumerate connected Linux USB devices matching NS35 normal (`343C:0000`) or
+/// bootloader (`1F29:0000`) IDs under `sysfs_usb_root`.
+///
+/// # Errors
+///
+/// Returns an error if `sysfs_usb_root` cannot be enumerated or a matching NS35
+/// device lacks valid `busnum`/`devnum` attributes.
+pub fn discover_ns35_at(sysfs_usb_root: &Path) -> Result<Vec<LinuxNs35Candidate>, String> {
+    let entries = sorted_dir_entries(sysfs_usb_root).map_err(|error| {
+        format!(
+            "Failed to read USB sysfs root {}: {error}",
+            sysfs_usb_root.display()
+        )
+    })?;
+
+    let mut candidates = Vec::new();
+    let mut ignored = Vec::new();
+
+    for (name, device_path) in entries {
+        if name.contains(':') || !device_path.is_dir() {
+            continue;
+        }
+        let Some((vendor, product)) = read_usb_ids(&name, &device_path, &mut ignored) else {
+            continue;
+        };
+        if (vendor, product) != NS35_NORMAL_VID_PID && (vendor, product) != NS35_BOOTLOADER_VID_PID
+        {
+            continue;
+        }
+        let bus_num = read_required_usb_bus_u8(&name, &device_path, "busnum")?;
+        let dev_num = read_required_usb_bus_u8(&name, &device_path, "devnum")?;
+        let dev_path = PathBuf::from(format!("/dev/bus/usb/{bus_num:03}/{dev_num:03}"));
+        let entry_id = fnv1a_64(&[
+            b"linux-ns35",
+            device_path.as_os_str().as_encoded_bytes(),
+            &[bus_num, dev_num],
+        ]);
+        let product_string = read_optional_field(&device_path, "product", &mut ignored);
+        candidates.push(LinuxNs35Candidate {
+            entry_id,
+            vendor,
+            product,
+            bus_num,
+            dev_num,
+            dev_path,
+            product_string,
+        });
+    }
+
+    Ok(candidates)
+}
+
+fn read_required_usb_bus_u8(name: &str, device_path: &Path, attr: &str) -> Result<u8, String> {
+    let raw = read_sysfs_raw(&device_path.join(attr))?
+        .ok_or_else(|| format!("NS35 USB device {name} is missing {attr}"))?;
+    let value = raw
+        .parse::<u8>()
+        .map_err(|_| format!("NS35 USB device {name} has invalid {attr} {raw:?}"))?;
+    if value == 0 {
+        return Err(format!("NS35 USB device {name} has zero {attr}"));
+    }
+    Ok(value)
+}
+
+/// Find the `/dev/sgN` SCSI generic device node correlated with `ancestor`
+/// under `/sys/bus/usb/devices`.
+///
+/// # Errors
+///
+/// Returns an error if `/sys/bus/usb/devices` cannot be enumerated, the matching
+/// device's `scsi_generic` directory cannot be read, or multiple `/dev/sg*` nodes
+/// are attached to the same USB device.
+pub fn find_scsi_generic_node(ancestor: u64) -> Result<Option<PathBuf>, String> {
+    find_scsi_generic_node_at(Path::new(DEFAULT_USB_SYSFS_ROOT), ancestor)
+}
+
+/// Find the `/dev/sgN` SCSI generic device node correlated with `ancestor`
+/// under `sysfs_usb_root`.
+///
+/// Requires a single LUN-0 (`:0`) `scsi_generic/sgN` entry to match the
+/// updater's qualified single-LUN Bluetooth contract.
+///
+/// # Errors
+///
+/// Returns an error if `sysfs_usb_root` cannot be enumerated, the matching
+/// device exposes a non-zero LUN or multiple `/dev/sg*` nodes, or reading
+/// `scsi_generic` fails.
+pub fn find_scsi_generic_node_at(
+    sysfs_usb_root: &Path,
+    ancestor: u64,
+) -> Result<Option<PathBuf>, String> {
+    let entries = sorted_dir_entries(sysfs_usb_root).map_err(|error| {
+        format!(
+            "Failed to read USB sysfs root {}: {error}",
+            sysfs_usb_root.display()
+        )
+    })?;
+
+    let mut ignored = Vec::new();
+    let mut found_device: Option<PathBuf> = None;
+
+    for (name, device_path) in entries {
+        if name.contains(':') || !device_path.is_dir() {
+            continue;
+        }
+        let Some((busnum, _devnum, devpath)) = read_session_keys(&name, &device_path, &mut ignored)
+        else {
+            continue;
+        };
+        if session_ancestor_id(busnum, &devpath) == ancestor {
+            if found_device.is_some() {
+                return Err(
+                    "Multiple USB sysfs entries matched the selected physical ancestor".into(),
+                );
+            }
+            found_device = Some(device_path);
+        }
+    }
+
+    let Some(device_path) = found_device else {
+        return Ok(None);
+    };
+    collect_scsi_generic_nodes(&device_path)
+}
+
+/// Return `true` if a sysfs SCSI LUN directory name (e.g. `"0:0:0:0"`) identifies LUN 0.
+#[must_use]
+pub fn is_linux_lun0(lun_name: &str) -> bool {
+    lun_name.rsplit(':').next() == Some("0")
+}
+
+fn collect_scsi_generic_nodes(device_path: &Path) -> Result<Option<PathBuf>, String> {
+    let entries = sorted_dir_entries(device_path).map_err(|error| {
+        format!(
+            "Failed to enumerate USB device {}: {error}",
+            device_path.display()
+        )
+    })?;
+
+    let mut nodes: Vec<(String, PathBuf)> = Vec::new();
+    for (name, path) in entries {
+        if !path.is_dir() {
+            continue;
+        }
+        if name.starts_with("host") {
+            collect_sg_under_host(&path, &mut nodes)?;
+        } else if name.contains(':') {
+            let iface_entries = sorted_dir_entries(&path).map_err(|error| {
+                format!(
+                    "Failed to enumerate USB interface {}: {error}",
+                    path.display()
+                )
+            })?;
+            for (child_name, child_path) in iface_entries {
+                if child_name.starts_with("host") && child_path.is_dir() {
+                    collect_sg_under_host(&child_path, &mut nodes)?;
+                }
+            }
+        }
+    }
+
+    match nodes.as_slice() {
+        [] => Ok(None),
+        [(lun_name, node)] => {
+            if !is_linux_lun0(lun_name) {
+                return Err(format!(
+                    "Selected SCSI generic node {} is on non-zero LUN {lun_name}; only LUN 0 is supported",
+                    node.display()
+                ));
+            }
+            Ok(Some(node.clone()))
+        }
+        many => Err(format!(
+            "Selected USB device exposes {} /dev/sg* nodes ({}); only a single LUN-0 device is supported",
+            many.len(),
+            many.iter()
+                .map(|(_, path)| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn collect_sg_under_host(
+    host_path: &Path,
+    nodes: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let targets = sorted_dir_entries(host_path).map_err(|error| {
+        format!(
+            "Failed to enumerate SCSI host {}: {error}",
+            host_path.display()
+        )
+    })?;
+    for (target_name, target_path) in targets {
+        if !target_name.starts_with("target") || !target_path.is_dir() {
+            continue;
+        }
+        let luns = sorted_dir_entries(&target_path).map_err(|error| {
+            format!(
+                "Failed to enumerate SCSI target {}: {error}",
+                target_path.display()
+            )
+        })?;
+        for (lun_name, lun_path) in luns {
+            if !lun_name.contains(':') || !lun_path.is_dir() {
+                continue;
+            }
+            let sg_dir = lun_path.join("scsi_generic");
+            if !sg_dir.is_dir() {
+                continue;
+            }
+            let sg_entries = sorted_dir_entries(&sg_dir).map_err(|error| {
+                format!(
+                    "Failed to enumerate SCSI generic directory {}: {error}",
+                    sg_dir.display()
+                )
+            })?;
+            for (sg_name, sg_path) in sg_entries {
+                if sg_path.is_dir() && is_valid_sg_node_name(&sg_name) {
+                    nodes.push((lun_name.clone(), PathBuf::from("/dev").join(sg_name)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_sg_node_name(name: &str) -> bool {
+    name.strip_prefix("sg").is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+/// Validate a Linux block device node basename (e.g. `sda`, `sda1`, `mmcblk0p1`)
+/// before resolving `/dev/<name>`.
+///
+/// # Errors
+///
+/// Returns an error if `name` is empty, starts with `.`, or contains path
+/// separators or unexpected characters.
+pub fn validate_linux_block_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err("Invalid correlated Linux block device identifier".into());
+    }
+    Ok(())
+}
+
+/// Validate that a fresh discovery snapshot still identifies the bound transport
+/// attachment without ambiguity or incomplete enumeration.
+///
+/// # Errors
+///
+/// Returns an error if discovery is incomplete, ambiguous, or points to a
+/// different physical ancestor or generation.
+pub fn validate_transport_snapshot(
+    snapshot: &Snapshot,
+    target: &NativeCandidate,
+    component: Component,
+) -> Result<(), String> {
+    let selected = Discovery::select_from(
+        snapshot.candidates.iter().map(NativeCandidate::core),
+        !snapshot.incomplete.is_empty(),
+        true,
+        component,
+    )
+    .map_err(|error| error.to_string())?;
+    if selected.ancestor != target.ancestor || selected.generation != target.generation {
+        return Err("Transport attachment changed".into());
+    }
+    Ok(())
+}
+
+/// Build a [`CompletionObservation`] by comparing `snapshot` against `target`.
+#[must_use]
+pub fn observe_completion(target: &NativeCandidate, snapshot: &Snapshot) -> CompletionObservation {
+    let selected_candidate = snapshot
+        .candidates
+        .iter()
+        .find(|candidate| candidate.ancestor == target.ancestor);
+    let selected_present = selected_candidate.is_some();
+    let generation_changed =
+        selected_candidate.is_some_and(|candidate| candidate.generation != target.generation);
+    let other_candidate_present = snapshot
+        .candidates
+        .iter()
+        .any(|candidate| candidate.ancestor != target.ancestor);
+    CompletionObservation {
+        selected_present,
+        other_candidate_present,
+        discovery_complete: snapshot.incomplete.is_empty(),
+        usb_events: u64::from(!selected_present || generation_changed),
+        usb_arrivals: u64::from(generation_changed),
+    }
+}
+
+/// Linux `SG_IO` ioctl request code (`<scsi/sg.h>`).
+pub const SG_IO: u32 = 0x2285;
+/// Linux `sg_io_hdr_t.interface_id` required value (`'S'`).
+pub const SG_INTERFACE_ID: i32 = b'S' as i32;
+/// Linux `SG_DXFER_TO_DEV` transfer direction.
+pub const SG_DXFER_TO_DEV: i32 = -2;
+/// Linux `SG_DXFER_FROM_DEV` transfer direction.
+pub const SG_DXFER_FROM_DEV: i32 = -3;
+/// Default per-command `SG_IO` timeout in milliseconds.
+pub const SG_DEFAULT_TIMEOUT_MS: u32 = 5_000;
+/// Default sense buffer size in bytes for `SG_IO` commands.
+pub const SG_SENSE_BUFFER_LEN: usize = 32;
+/// Linux SCSI `DRIVER_SENSE` status value reported alongside `CHECK CONDITION`.
+pub const SG_DRIVER_SENSE: u16 = 0x08;
+/// SCSI `GOOD` status byte.
+pub const SG_SCSI_STATUS_GOOD: u8 = 0x00;
+/// SCSI `CHECK CONDITION` status byte.
+pub const SG_SCSI_STATUS_CHECK_CONDITION: u8 = 0x02;
+
+/// `#[repr(C)]` layout matching Linux `<scsi/sg.h>` `sg_io_hdr_t` on both 64-bit
+/// (88 bytes) and 32-bit (64 bytes) targets.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SgIoRequest {
+    pub interface_id: i32,
+    pub dxfer_direction: i32,
+    pub cmd_len: u8,
+    pub mx_sb_len: u8,
+    pub iovec_count: u16,
+    pub dxfer_len: u32,
+    pub dxferp: *mut c_void,
+    pub cmdp: *const u8,
+    pub sbp: *mut u8,
+    pub timeout: u32,
+    pub flags: u32,
+    pub pack_id: i32,
+    pub usr_ptr: *mut c_void,
+    pub status: u8,
+    pub masked_status: u8,
+    pub msg_status: u8,
+    pub sb_len_wr: u8,
+    pub host_status: u16,
+    pub driver_status: u16,
+    pub resid: i32,
+    pub duration: u32,
+    pub info: u32,
+}
+
+impl Default for SgIoRequest {
+    fn default() -> Self {
+        Self {
+            interface_id: SG_INTERFACE_ID,
+            dxfer_direction: 0,
+            cmd_len: 0,
+            mx_sb_len: 0,
+            iovec_count: 0,
+            dxfer_len: 0,
+            dxferp: std::ptr::null_mut(),
+            cmdp: std::ptr::null(),
+            sbp: std::ptr::null_mut(),
+            timeout: SG_DEFAULT_TIMEOUT_MS,
+            flags: 0,
+            pack_id: 0,
+            usr_ptr: std::ptr::null_mut(),
+            status: 0,
+            masked_status: 0,
+            msg_status: 0,
+            sb_len_wr: 0,
+            host_status: 0,
+            driver_status: 0,
+            resid: 0,
+            duration: 0,
+            info: 0,
+        }
+    }
+}
+
+impl SgIoRequest {
+    /// Construct a validated `SG_IO` request header pointing at caller-owned buffers.
+    ///
+    /// Callers must keep `cmdp`, `dxferp`, and `sbp` alive and properly aligned for
+    /// the duration of the `ioctl(fd, SG_IO, &mut hdr)` call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `dxfer_direction` is unsupported, `cmd_len` is not in
+    /// `1..=16`, or buffer lengths exceed their C field ranges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        dxfer_direction: i32,
+        cmdp: *const u8,
+        cmd_len: usize,
+        dxferp: *mut c_void,
+        dxfer_len: usize,
+        sbp: *mut u8,
+        mx_sb_len: usize,
+        timeout_ms: u32,
+    ) -> Result<Self, String> {
+        if dxfer_direction != SG_DXFER_TO_DEV && dxfer_direction != SG_DXFER_FROM_DEV {
+            return Err(format!("Unsupported SG_IO direction {dxfer_direction}"));
+        }
+        if !(1..=16).contains(&cmd_len) {
+            return Err(format!("SCSI CDB length {cmd_len} must be in 1..=16"));
+        }
+        let cmd_len_u8 =
+            u8::try_from(cmd_len).map_err(|_| "SCSI CDB length exceeds u8".to_owned())?;
+        let dxfer_len_u32 =
+            u32::try_from(dxfer_len).map_err(|_| "SG_IO transfer length exceeds u32".to_owned())?;
+        let mx_sb_len_u8 =
+            u8::try_from(mx_sb_len).map_err(|_| "SG_IO sense length exceeds u8".to_owned())?;
+        Ok(Self {
+            interface_id: SG_INTERFACE_ID,
+            dxfer_direction,
+            cmd_len: cmd_len_u8,
+            mx_sb_len: mx_sb_len_u8,
+            dxfer_len: dxfer_len_u32,
+            dxferp,
+            cmdp,
+            sbp,
+            timeout: timeout_ms.max(1),
+            ..Self::default()
+        })
+    }
+}
+
+/// Evaluate a completed `SG_IO` header and optional sense buffer, returning
+/// the actual number of transferred bytes on success.
+///
+/// # Errors
+///
+/// Returns a contextual error including `status`, `host_status`, `driver_status`,
+/// decoded SCSI sense fields (when available), or invalid residual counts.
+pub fn evaluate_sg_io_result(
+    hdr: &SgIoRequest,
+    dxfer_len: usize,
+    sense_buf: &[u8],
+) -> Result<usize, String> {
+    if hdr.status != SG_SCSI_STATUS_GOOD || hdr.host_status != 0 || hdr.driver_status != 0 {
+        let mut detail = format!(
+            "SG_IO failed: status=0x{:02x} host_status=0x{:04x} driver_status=0x{:04x} sb_len_wr={} resid={}",
+            hdr.status, hdr.host_status, hdr.driver_status, hdr.sb_len_wr, hdr.resid
+        );
+        if hdr.sb_len_wr > 0 {
+            use std::fmt::Write as _;
+            let len = usize::from(hdr.sb_len_wr).min(sense_buf.len());
+            let raw_sense = &sense_buf[..len];
+            match decode_sense(raw_sense) {
+                Ok(sense) => {
+                    let _ = write!(
+                        detail,
+                        "; sense format={:?} deferred={} key=0x{:x} asc=0x{:02x} ascq=0x{:02x} truncated={}",
+                        sense.format,
+                        sense.deferred,
+                        sense.key,
+                        sense.asc,
+                        sense.ascq,
+                        sense.truncated
+                    );
+                }
+                Err(error) => {
+                    let _ = write!(
+                        detail,
+                        "; sense_decode_error={error}; sense={raw_sense:02x?}"
+                    );
+                }
+            }
+        }
+        return Err(detail);
+    }
+    let resid = usize::try_from(hdr.resid)
+        .map_err(|_| format!("SG_IO reported negative residual count {}", hdr.resid))?;
+    dxfer_len
+        .checked_sub(resid)
+        .ok_or_else(|| format!("SG_IO residual count {resid} exceeds requested length {dxfer_len}"))
+}
+
+/// Compute the Linux `USBDEVFS_CONTROL` (`_IOWR('U', 0, usbdevfs_ctrltransfer)`)
+/// ioctl number for `struct_size` on the current target architecture.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub const fn usbdevfs_control_ioctl(struct_size: usize) -> u32 {
+    let nr = 0_u32;
+    let ty = b'U' as u32;
+    if cfg!(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )) {
+        // _IOC_READ (2) | _IOC_WRITE (4) = 6, _IOC_DIRSHIFT = 29, 13-bit size field
+        (6_u32 << 29) | (((struct_size as u32) & 0x1fff) << 16) | (ty << 8) | nr
+    } else {
+        // _IOC_WRITE (1) | _IOC_READ (2) = 3, _IOC_DIRSHIFT = 30, 14-bit size field
+        (3_u32 << 30) | (((struct_size as u32) & 0x3fff) << 16) | (ty << 8) | nr
+    }
+}
+
+/// `USBDEVFS_CONTROL` ioctl number matching [`UsbDevFsCtrlTransfer`] on this target.
+pub const USBDEVFS_CONTROL: u32 =
+    usbdevfs_control_ioctl(std::mem::size_of::<UsbDevFsCtrlTransfer>());
+
+/// `#[repr(C)]` layout matching Linux `<linux/usbdevice_fs.h>` `usbdevfs_ctrltransfer`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct UsbDevFsCtrlTransfer {
+    pub request_type: u8,
+    pub request: u8,
+    pub value: u16,
+    pub index: u16,
+    pub length: u16,
+    pub timeout: u32,
+    pub data: *mut c_void,
+}
+
+impl UsbDevFsCtrlTransfer {
+    /// Construct a validated `USBDEVFS_CONTROL` request structure.
+    ///
+    /// Callers must keep `data` valid and properly sized (`length` bytes) for the
+    /// duration of the `ioctl(fd, USBDEVFS_CONTROL, &mut ctrl)` call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `length` exceeds `u16::MAX`.
+    pub fn build(
+        request_type: u8,
+        request: u8,
+        value: u16,
+        index: u16,
+        data: *mut c_void,
+        length: usize,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let length_u16 = u16::try_from(length)
+            .map_err(|_| format!("EP0 control transfer length {length} exceeds u16::MAX"))?;
+        Ok(Self {
+            request_type,
+            request,
+            value,
+            index,
+            length: length_u16,
+            timeout: timeout_to_ms(timeout),
+            data,
+        })
+    }
+}
+
+/// Convert a [`Duration`] to a strictly positive millisecond timeout for Linux ioctls.
+#[must_use]
+pub fn timeout_to_ms(timeout: Duration) -> u32 {
+    u32::try_from(timeout.as_millis())
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
+#[cfg(target_os = "linux")]
+mod linux_errno {
+    pub const EPERM: i32 = nix::libc::EPERM;
+    pub const ENOENT: i32 = nix::libc::ENOENT;
+    pub const EACCES: i32 = nix::libc::EACCES;
+    pub const ENODEV: i32 = nix::libc::ENODEV;
+    pub const EPIPE: i32 = nix::libc::EPIPE;
+    pub const ECONNRESET: i32 = nix::libc::ECONNRESET;
+    pub const ESHUTDOWN: i32 = nix::libc::ESHUTDOWN;
+    pub const ETIMEDOUT: i32 = nix::libc::ETIMEDOUT;
+}
+
+#[cfg(not(target_os = "linux"))]
+mod linux_errno {
+    // Canonical Linux asm-generic errno values so classification stays unit-testable on macOS/Windows.
+    pub const EPERM: i32 = 1;
+    pub const ENOENT: i32 = 2;
+    pub const EACCES: i32 = 13;
+    pub const ENODEV: i32 = 19;
+    pub const EPIPE: i32 = 32;
+    pub const ECONNRESET: i32 = 104;
+    pub const ESHUTDOWN: i32 = 108;
+    pub const ETIMEDOUT: i32 = 110;
+}
+
+/// Return `true` when `errno` represents a Linux permission denial (`EACCES` or `EPERM`).
+#[must_use]
+pub const fn is_linux_permission_errno(errno: i32) -> bool {
+    matches!(errno, linux_errno::EACCES | linux_errno::EPERM)
+}
+
+/// Classify a Linux `errno` from `USBDEVFS_CONTROL` into [`Ns35IoErrorKind`].
+#[must_use]
+pub const fn classify_linux_usb_errno(errno: i32) -> Ns35IoErrorKind {
+    match errno {
+        linux_errno::ETIMEDOUT => Ns35IoErrorKind::Timeout,
+        linux_errno::ENODEV
+        | linux_errno::ESHUTDOWN
+        | linux_errno::ECONNRESET
+        | linux_errno::ENOENT => Ns35IoErrorKind::Disconnected,
+        linux_errno::EPIPE => Ns35IoErrorKind::Stall,
+        _ => Ns35IoErrorKind::Other,
+    }
+}
+
+/// Format an actionable error message for a Linux `errno` returned by USB EP0 access.
+#[must_use]
+pub fn format_linux_usb_errno(errno: i32, operation: &str) -> String {
+    if is_linux_permission_errno(errno) {
+        return format!(
+            "{operation} failed with permission error (errno {errno}). {}",
+            ns35_permission_guidance()
+        );
+    }
+    let label = match errno {
+        linux_errno::ETIMEDOUT => "ETIMEDOUT",
+        linux_errno::ENODEV => "ENODEV",
+        linux_errno::ESHUTDOWN => "ESHUTDOWN",
+        linux_errno::ECONNRESET => "ECONNRESET",
+        linux_errno::ENOENT => "ENOENT",
+        linux_errno::EPIPE => "EPIPE",
+        _ => "errno",
+    };
+    format!(
+        "{operation} failed ({label}={errno}): {}",
+        std::io::Error::from_raw_os_error(errno)
+    )
 }
 
 fn inspect_usb_device(
@@ -1669,5 +2374,391 @@ proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
         assert_eq!(target.mount.as_deref(), Some(mount_dir.as_path()));
         let parsed = gulikit_core::version::MainVersion::parse(&raw).unwrap();
         assert_eq!(parsed.to_string(), "5.9");
+    }
+
+    #[test]
+    fn discover_ns35_at_finds_normal_and_bootloader_nodes_and_rejects_bad_bus_dev() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usb_root = tmp.path().join("usb");
+        create_usb_device(
+            &usb_root,
+            &UsbFixture {
+                dir_name: "1-2",
+                vid: "343c",
+                pid: "0000",
+                busnum: "1",
+                devnum: "7",
+                devpath: "2",
+                manufacturer: None,
+                product: Some("USB Type-C Digital AV Adapter"),
+                config_value: Some("1"),
+            },
+        );
+        create_usb_device(
+            &usb_root,
+            &UsbFixture {
+                dir_name: "2-3",
+                vid: "1f29",
+                pid: "0000",
+                busnum: "2",
+                devnum: "14",
+                devpath: "3",
+                manufacturer: None,
+                product: None,
+                config_value: Some("1"),
+            },
+        );
+        create_usb_device(
+            &usb_root,
+            &UsbFixture {
+                dir_name: "2-4",
+                vid: "34d3",
+                pid: "1100",
+                busnum: "2",
+                devnum: "15",
+                devpath: "4",
+                manufacturer: Some("GuliKit"),
+                product: Some("NS39"),
+                config_value: Some("1"),
+            },
+        );
+
+        let found = discover_ns35_at(&usb_root).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].vendor, 0x343c);
+        assert_eq!(found[0].product, 0x0000);
+        assert_eq!(found[0].bus_num, 1);
+        assert_eq!(found[0].dev_num, 7);
+        assert_eq!(found[0].dev_path, PathBuf::from("/dev/bus/usb/001/007"));
+        assert_eq!(
+            found[0].product_string.as_deref(),
+            Some("USB Type-C Digital AV Adapter")
+        );
+        assert_eq!(found[1].vendor, 0x1f29);
+        assert_eq!(found[1].dev_path, PathBuf::from("/dev/bus/usb/002/014"));
+        assert_eq!(found[1].product_string, None);
+
+        let native = found[0].to_native_candidate();
+        assert_eq!(native.ancestor, found[0].entry_id);
+        assert_eq!(native.generation, found[0].entry_id);
+        assert!(!native.main_volume_candidate);
+        assert!(!native.bluetooth_transport_candidate);
+        assert_eq!(
+            native.usb,
+            Some(UsbIdentity {
+                vendor: 0x343c,
+                product: 0x0000
+            })
+        );
+        assert_eq!(native.disks, [] as [Disk; 0]);
+        assert!(native.mount.is_none());
+
+        // Stable entry_id across repeated scans.
+        assert_eq!(
+            discover_ns35_at(&usb_root).unwrap()[0].entry_id,
+            found[0].entry_id
+        );
+
+        // Zero busnum must fail loudly for a matching NS35 VID:PID.
+        write_attr(&usb_root.join("1-2"), "busnum", "0");
+        assert!(discover_ns35_at(&usb_root).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_scsi_generic_node_at_correlates_lun0_and_rejects_nonzero_or_multiple() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usb_root = tmp.path().join("usb");
+        let dev = create_usb_device(
+            &usb_root,
+            &UsbFixture {
+                dir_name: "1-4",
+                vid: "8087",
+                pid: "1024",
+                busnum: "1",
+                devnum: "12",
+                devpath: "4",
+                manufacturer: Some("Actions"),
+                product: Some("Gamepad Updater"),
+                config_value: Some("1"),
+            },
+        );
+        let iface = add_bot_interface(&dev, "1-4:1.0");
+        let lun = add_scsi_lun(
+            &iface,
+            "host1",
+            "target1:0:0",
+            "1:0:0:0",
+            "Gamepad",
+            "Updater",
+            "1.00",
+        );
+        let mounts_path = write_mounts(tmp.path(), "");
+        let snapshot = discover_at(&usb_root, &mounts_path).unwrap();
+        let ancestor = snapshot.candidates[0].ancestor;
+
+        // No scsi_generic directory yet -> Ok(None).
+        assert_eq!(
+            find_scsi_generic_node_at(&usb_root, ancestor).unwrap(),
+            None
+        );
+
+        // Add LUN 0 sg3 -> Ok(Some("/dev/sg3")).
+        fs::create_dir_all(lun.join("scsi_generic/sg3")).unwrap();
+        assert_eq!(
+            find_scsi_generic_node_at(&usb_root, ancestor).unwrap(),
+            Some(PathBuf::from("/dev/sg3"))
+        );
+
+        // Unmatched ancestor -> Ok(None).
+        assert_eq!(
+            find_scsi_generic_node_at(&usb_root, ancestor.wrapping_add(1)).unwrap(),
+            None
+        );
+
+        // Adding a second sg node must be refused rather than guessing.
+        fs::create_dir_all(lun.join("scsi_generic/sg4")).unwrap();
+        assert!(find_scsi_generic_node_at(&usb_root, ancestor).is_err());
+
+        // Non-zero LUN must be refused.
+        let lun1_tmp = tempfile::tempdir().unwrap();
+        let lun1_root = lun1_tmp.path().join("usb");
+        let dev1 = create_usb_device(
+            &lun1_root,
+            &UsbFixture {
+                dir_name: "1-5",
+                vid: "8087",
+                pid: "1024",
+                busnum: "1",
+                devnum: "13",
+                devpath: "5",
+                manufacturer: None,
+                product: None,
+                config_value: Some("1"),
+            },
+        );
+        let lun1 = add_scsi_lun(
+            &add_bot_interface(&dev1, "1-5:1.0"),
+            "host2",
+            "target2:0:0",
+            "2:0:0:1",
+            "Gamepad",
+            "Updater",
+            "1.00",
+        );
+        fs::create_dir_all(lun1.join("scsi_generic/sg9")).unwrap();
+        let lun1_ancestor = session_ancestor_id(1, "5");
+        assert!(find_scsi_generic_node_at(&lun1_root, lun1_ancestor).is_err());
+    }
+
+    #[test]
+    fn sg_io_layout_builder_and_sense_evaluation() {
+        // Verify exact Linux ABI sizes.
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(std::mem::size_of::<SgIoRequest>(), 88);
+            assert_eq!(std::mem::offset_of!(SgIoRequest, dxferp), 16);
+            assert_eq!(std::mem::offset_of!(SgIoRequest, usr_ptr), 56);
+            assert_eq!(std::mem::offset_of!(SgIoRequest, status), 64);
+            assert_eq!(std::mem::offset_of!(SgIoRequest, resid), 72);
+        } else if cfg!(target_pointer_width = "32") {
+            assert_eq!(std::mem::size_of::<SgIoRequest>(), 64);
+        }
+
+        let mut cdb = [0xf1_u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut data = [0_u8; 20];
+        let mut sense = [0_u8; SG_SENSE_BUFFER_LEN];
+        let mut hdr = SgIoRequest::build(
+            SG_DXFER_FROM_DEV,
+            cdb.as_mut_ptr(),
+            cdb.len(),
+            data.as_mut_ptr().cast(),
+            data.len(),
+            sense.as_mut_ptr(),
+            sense.len(),
+            SG_DEFAULT_TIMEOUT_MS,
+        )
+        .unwrap();
+        assert_eq!(hdr.interface_id, i32::from(b'S'));
+        assert_eq!(hdr.timeout, 5_000);
+        assert_eq!(hdr.mx_sb_len, 32);
+        assert_eq!(evaluate_sg_io_result(&hdr, 20, &sense).unwrap(), 20);
+        hdr.resid = 19;
+        assert_eq!(evaluate_sg_io_result(&hdr, 20, &sense).unwrap(), 1);
+        hdr.resid = -1;
+        assert!(evaluate_sg_io_result(&hdr, 20, &sense).is_err());
+        hdr.resid = 21;
+        assert!(evaluate_sg_io_result(&hdr, 20, &sense).is_err());
+
+        // Fixed-format SCSI CHECK CONDITION sense decoding.
+        sense[0] = 0x70;
+        sense[2] = 0x05; // ILLEGAL REQUEST
+        sense[7] = 10;
+        sense[12] = 0x20; // INVALID COMMAND OPERATION CODE
+        sense[13] = 0x00;
+        hdr.resid = 0;
+        hdr.status = SG_SCSI_STATUS_CHECK_CONDITION;
+        hdr.driver_status = SG_DRIVER_SENSE;
+        hdr.sb_len_wr = 18;
+        let err = evaluate_sg_io_result(&hdr, 20, &sense).unwrap_err();
+        assert!(err.contains("key=0x5"), "{err}");
+        assert!(err.contains("asc=0x20"), "{err}");
+        assert!(err.contains("ascq=0x00"), "{err}");
+
+        assert!(
+            SgIoRequest::build(
+                0,
+                cdb.as_ptr(),
+                cdb.len(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                5_000,
+            )
+            .is_err()
+        );
+        assert!(
+            SgIoRequest::build(
+                SG_DXFER_TO_DEV,
+                cdb.as_ptr(),
+                17,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                5_000,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn usbdevfs_control_layout_and_errno_classification() {
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(std::mem::size_of::<UsbDevFsCtrlTransfer>(), 24);
+            assert_eq!(std::mem::offset_of!(UsbDevFsCtrlTransfer, timeout), 8);
+            assert_eq!(std::mem::offset_of!(UsbDevFsCtrlTransfer, data), 16);
+            assert_eq!(usbdevfs_control_ioctl(24), 0xc018_5500);
+        } else if cfg!(target_pointer_width = "32") {
+            assert_eq!(std::mem::size_of::<UsbDevFsCtrlTransfer>(), 16);
+            assert_eq!(usbdevfs_control_ioctl(16), 0xc010_5500);
+        }
+
+        let mut data = [0_u8; 8];
+        let ctrl = UsbDevFsCtrlTransfer::build(
+            0xc0,
+            0x12,
+            0x0001,
+            0x00c0,
+            data.as_mut_ptr().cast(),
+            data.len(),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(ctrl.length, 8);
+        assert_eq!(ctrl.timeout, 1);
+        assert!(
+            UsbDevFsCtrlTransfer::build(
+                0x40,
+                0x11,
+                0,
+                0,
+                std::ptr::null_mut(),
+                usize::from(u16::MAX) + 1,
+                Duration::from_secs(5),
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            classify_linux_usb_errno(linux_errno::ETIMEDOUT),
+            Ns35IoErrorKind::Timeout
+        );
+        for disconnected in [
+            linux_errno::ENODEV,
+            linux_errno::ESHUTDOWN,
+            linux_errno::ECONNRESET,
+            linux_errno::ENOENT,
+        ] {
+            assert_eq!(
+                classify_linux_usb_errno(disconnected),
+                Ns35IoErrorKind::Disconnected
+            );
+        }
+        assert_eq!(
+            classify_linux_usb_errno(linux_errno::EPIPE),
+            Ns35IoErrorKind::Stall
+        );
+        for perm in [linux_errno::EACCES, linux_errno::EPERM] {
+            assert_eq!(classify_linux_usb_errno(perm), Ns35IoErrorKind::Other);
+            let msg = format_linux_usb_errno(perm, "open /dev/bus/usb/001/002");
+            assert!(
+                msg.contains("contrib/linux/70-gulikit-updater.rules"),
+                "{msg}"
+            );
+        }
+        assert!(scsi_generic_missing_guidance().contains("modprobe sg"));
+        assert!(validate_linux_block_name("sda1").is_ok());
+        assert!(validate_linux_block_name("mmcblk0p1").is_ok());
+        for bad in ["", ".sda", "../sda", "sda/1", "sda 1"] {
+            assert!(validate_linux_block_name(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn observe_completion_distinguishes_pending_detach_and_reenumeration() {
+        use gulikit_core::update::CompletionDecision;
+        let target = NativeCandidate {
+            ancestor: 10,
+            generation: 20,
+            main_volume_candidate: true,
+            bluetooth_transport_candidate: false,
+            observed_profile: true,
+            conflicting_model: false,
+            usb: Some(UsbIdentity::for_update_mode(Component::Main)),
+            storage_identities: Vec::new(),
+            disks: Vec::new(),
+            mount: Some(PathBuf::from("/media/user/GuliKit")),
+        };
+        let same = Snapshot {
+            candidates: vec![target.clone()],
+            incomplete: Vec::new(),
+        };
+        assert_eq!(
+            observe_completion(&target, &same).decision(),
+            CompletionDecision::Pending
+        );
+        assert_eq!(observe_completion(&target, &same).at_deadline(), Ok(false));
+
+        let detached = Snapshot {
+            candidates: Vec::new(),
+            incomplete: Vec::new(),
+        };
+        assert_eq!(
+            observe_completion(&target, &detached).decision(),
+            CompletionDecision::ExpectedDetach
+        );
+
+        let mut reenumerated = target.clone();
+        reenumerated.generation = 21;
+        let reenum_snap = Snapshot {
+            candidates: vec![reenumerated],
+            incomplete: Vec::new(),
+        };
+        assert_eq!(
+            observe_completion(&target, &reenum_snap).decision(),
+            CompletionDecision::Invalidated
+        );
+
+        let mut other = target.clone();
+        other.ancestor = 99;
+        let other_snap = Snapshot {
+            candidates: vec![other],
+            incomplete: Vec::new(),
+        };
+        assert_eq!(
+            observe_completion(&target, &other_snap).decision(),
+            CompletionDecision::Invalidated
+        );
     }
 }
