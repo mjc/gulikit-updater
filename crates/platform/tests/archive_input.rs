@@ -8,6 +8,7 @@ fn selection() -> ArchiveSelection {
     ArchiveSelection::try_from(ArchiveSelectionData {
         archive_revision: "a".repeat(40),
         path: format!("/kk3-max/base/v{}/{}", release.version, release.archive),
+        product_id: None,
         component: Component::Main,
         version: release.version.into(),
         archive: release.archive.into(),

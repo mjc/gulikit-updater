@@ -460,6 +460,7 @@ mod tests {
         let selection = ArchiveSelection::try_from(ArchiveSelectionData {
             archive_revision: "a".repeat(40),
             path: "/kk3-max/base/v3.1/GuliKit_NS39_V3.1.zip".into(),
+            product_id: None,
             component: Component::Main,
             version: "3.1".into(),
             archive: "GuliKit_NS39_V3.1.zip".into(),
@@ -477,6 +478,7 @@ mod tests {
         let data = selection.data();
         let package = PackageInfo {
             model: Model::Kk3Max,
+            product_id: None,
             component: data.component,
             version: data.version.clone(),
             payload_size: 43_140,

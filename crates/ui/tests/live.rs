@@ -33,6 +33,7 @@ fn archived_main_package(version: &str) -> gulikit_core::package::PackageInfo {
         ArchiveSelection::try_from(ArchiveSelectionData {
             archive_revision: "a".repeat(40),
             path: format!("/kk3-max/base/v{version}/{archive}"),
+            product_id: None,
             component: Component::Main,
             version: version.into(),
             archive,
@@ -64,6 +65,7 @@ fn compiled_bluetooth_package() -> gulikit_core::package::PackageInfo {
         .unwrap();
     gulikit_core::package::PackageInfo {
         model: gulikit_core::package::Model::Kk3Max,
+        product_id: None,
         component: Component::Bluetooth,
         version: release.version.into(),
         payload_size: release.payload_size(),

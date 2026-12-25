@@ -280,6 +280,7 @@ impl DemoDevice {
         // and the native backend refuses every other product before reading a package.
         let info = PackageInfo {
             model: Model::Kk3Max,
+            product_id: None,
             component,
             version,
             payload_size: if component == Component::Main {

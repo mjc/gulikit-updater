@@ -471,6 +471,7 @@ mod tests {
             path: "missing.zip".into(),
             expected: PackageInfo {
                 model: Model::Kk3Max,
+                product_id: None,
                 component: Component::Main,
                 version: release.version.into(),
                 payload_size: release.payload_size(),

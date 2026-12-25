@@ -711,6 +711,7 @@ mod tests {
             .unwrap();
         PackageInfo {
             model: release.model,
+            product_id: None,
             component: release.component,
             version: release.version.into(),
             payload_size: release.payload_size(),

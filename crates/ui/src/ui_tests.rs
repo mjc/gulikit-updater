@@ -703,6 +703,7 @@ pub(super) fn archived_package_info(
     };
     let info = gulikit_core::package::PackageInfo {
         model: gulikit_core::package::Model::Kk3Max,
+        product_id: None,
         component,
         version: record.version().to_owned(),
         payload_size: usize::try_from(payload.size).unwrap(),
@@ -714,6 +715,7 @@ pub(super) fn archived_package_info(
             ArchiveSelection::try_from(ArchiveSelectionData {
                 archive_revision: revision.to_owned(),
                 path: record.path().to_owned(),
+                product_id: None,
                 component,
                 version: record.version().to_owned(),
                 archive: record.filename().to_owned(),

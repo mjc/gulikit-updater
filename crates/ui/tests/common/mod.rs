@@ -39,6 +39,7 @@ pub fn package() -> PackageInfo {
         .unwrap();
     PackageInfo {
         model: Model::Kk3Max,
+        product_id: None,
         component: Component::Main,
         version: release.version.into(),
         payload_size: 51500,

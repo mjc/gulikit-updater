@@ -670,6 +670,7 @@ fn synthetic_main_package() -> gulikit_core::package::VerifiedPackage {
         gulikit_core::package::ArchiveSelectionData {
             archive_revision: "0123456789012345678901234567890123456789".into(),
             path: "/kk3-max/base/v5.9/GuliKit_NS39_V5.9.zip".into(),
+            product_id: None,
             component: Component::Main,
             version: "5.9".into(),
             archive: "GuliKit_NS39_V5.9.zip".into(),
@@ -726,6 +727,7 @@ fn synthetic_bt_package() -> gulikit_core::package::VerifiedPackage {
         gulikit_core::package::ArchiveSelectionData {
             archive_revision: "0123456789012345678901234567890123456789".into(),
             path: "/kk3-max/bluetooth/v5.07/NS39_BT_V5.07.zip".into(),
+            product_id: None,
             component: Component::Bluetooth,
             version: "5.07".into(),
             archive: "NS39_BT_V5.07.zip".into(),

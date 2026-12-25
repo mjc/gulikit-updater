@@ -59,14 +59,7 @@ pub fn inspect_package(
     Ok(VerifiedPackage::inspect(&bytes, model, component)?)
 }
 
-/// Re-read the selected archive before a transfer, checking its immutable snapshot.
-///
-/// # Errors
-/// Rejects non-regular files, unreadable files and any changed archive, member or payload.
-pub fn inspect_archive_package(
-    path: &Path,
-    selection: &ArchiveSelection,
-) -> Result<VerifiedPackage, InspectError> {
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, InspectError> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -79,7 +72,46 @@ pub fn inspect_archive_package(
         return Err(InspectError::NotFile);
     }
     let mut bytes = Vec::new();
-    file.take(selection.data().archive_size + 1)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Re-read the selected archive before a transfer, checking its immutable snapshot.
+///
+/// # Errors
+/// Rejects non-regular files, unreadable files and any changed archive, member or payload.
+pub fn inspect_archive_package(
+    path: &Path,
+    selection: &ArchiveSelection,
+) -> Result<VerifiedPackage, InspectError> {
+    let bytes = read_bounded_regular_file(path, selection.data().archive_size)?;
     Ok(VerifiedPackage::inspect_selected(&bytes, selection)?)
+}
+
+/// Read a bounded local `.zip` or `.bin` firmware package for any catalog product (untested).
+///
+/// Uses the same symlink-refusing, non-blocking bounded read path as [`inspect_archive_package`].
+///
+/// # Errors
+/// Rejects non-regular or unreadable files, oversized inputs, non-UTF-8 filenames,
+/// encrypted/ambiguous ZIP archives, and opaque Windows `.exe` updaters.
+pub fn inspect_untested_local_package(
+    path: &Path,
+    product_id: &str,
+    model_code: Option<&str>,
+    component: Component,
+) -> Result<VerifiedPackage, InspectError> {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            InspectError::Rejected(PackageError::LocalPackage(
+                "package filename must be valid UTF-8 with a .zip or .bin extension".into(),
+            ))
+        })?;
+    let bytes = read_bounded_regular_file(path, MAX_ARCHIVE_SIZE as u64)?;
+    Ok(VerifiedPackage::inspect_untested_local(
+        &bytes, filename, product_id, model_code, component,
+    )?)
 }

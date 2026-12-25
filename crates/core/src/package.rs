@@ -10,6 +10,7 @@ use std::{fmt, str::FromStr};
 pub const MAX_ARCHIVE_SIZE: usize = 64 * 1024 * 1024;
 const MAX_ARCHIVE_MEMBER_SIZE: usize = 4 * 1024 * 1024;
 const MAX_BLUETOOTH_PAYLOAD_SIZE: usize = 1024 * 1024;
+const LOCAL_SOURCE_URL: &str = "local://untested";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,7 +25,7 @@ pub enum Model {
     Kk3Max,
 }
 
-/// Fixed byte format understood by the KK3 Max package inspector.
+/// Fixed byte format understood by the package inspector.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArchiveParserKind {
@@ -32,6 +33,8 @@ pub enum ArchiveParserKind {
     MainBinV1,
     /// The reviewed KK3 Bluetooth PE32 layout with embedded signature/version/length.
     BluetoothPeV1,
+    /// A bounded raw firmware BIN for any catalog product; the selected member is the payload.
+    RawBinV1,
 }
 
 /// Descriptive snapshot supplied by the pinned archive-record loader.
@@ -44,6 +47,8 @@ pub enum ArchiveParserKind {
 pub struct ArchiveSelectionData {
     pub archive_revision: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_id: Option<String>,
     pub component: Component,
     pub version: String,
     pub archive: String,
@@ -169,11 +174,15 @@ pub enum PackageError {
     EmbeddedMetadata,
     #[error("archive selection is unsupported or malformed: {0}")]
     InvalidArchiveSelection(&'static str),
+    #[error("{0}")]
+    LocalPackage(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageInfo {
     pub model: Model,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_id: Option<String>,
     pub component: Component,
     pub version: String,
     pub payload_size: usize,
@@ -203,6 +212,7 @@ impl PackageInfo {
     pub fn matches_archive_selection(&self, selection: &ArchiveSelection) -> bool {
         let data = selection.data();
         self.model == Model::Kk3Max
+            && self.product_id == data.product_id
             && self.component == data.component
             && self.version == data.version
             && self.payload_size == usize::try_from(data.payload_size).unwrap_or(usize::MAX)
@@ -251,6 +261,7 @@ impl VerifiedPackage {
         Ok(Self {
             info: PackageInfo {
                 model,
+                product_id: None,
                 component,
                 version: release.version.into(),
                 payload_size: payload.len(),
@@ -287,7 +298,7 @@ impl VerifiedPackage {
         let member = read_member(bytes, &data.firmware_member, member_size)?;
         verify_bytes(&member, member_size, &data.member_sha256, "member")?;
         let (payload, bluetooth_version) = match data.parser {
-            ArchiveParserKind::MainBinV1 => (member, None),
+            ArchiveParserKind::MainBinV1 | ArchiveParserKind::RawBinV1 => (member, None),
             ArchiveParserKind::BluetoothPeV1 => {
                 let expected_payload_size = usize::try_from(data.payload_size)
                     .map_err(|_| PackageError::InvalidArchiveSelection("payload_size"))?;
@@ -303,6 +314,7 @@ impl VerifiedPackage {
         Ok(Self {
             info: PackageInfo {
                 model: Model::Kk3Max,
+                product_id: data.product_id.clone(),
                 component: data.component,
                 version: data.version.clone(),
                 payload_size: payload.len(),
@@ -314,6 +326,165 @@ impl VerifiedPackage {
             },
             payload,
             bluetooth_version,
+        })
+    }
+
+    /// Inspect a local `.zip` or raw `.bin` package for any catalog product (untested).
+    ///
+    /// Performs bounded, offline extraction and SHA-256 measurement without executing
+    /// embedded Windows executables. Ignores `__MACOSX/` and `._*` `AppleDouble` entries
+    /// and disambiguates multi-BIN ZIP archives using `model_code` or `product_id`.
+    ///
+    /// # Errors
+    /// Rejects empty, oversized, encrypted, non-regular, ambiguous, or opaque `.exe`-only inputs.
+    pub fn inspect_untested_local(
+        bytes: &[u8],
+        filename: &str,
+        product_id: &str,
+        model_code: Option<&str>,
+        component: Component,
+    ) -> Result<Self, PackageError> {
+        if bytes.is_empty() {
+            return Err(PackageError::LocalPackage("firmware file is empty".into()));
+        }
+        if bytes.len() > MAX_ARCHIVE_SIZE {
+            return Err(PackageError::Size {
+                kind: "archive",
+                expected: MAX_ARCHIVE_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let base_filename = file_basename(filename);
+        if has_extension(base_filename, "bin") {
+            return Self::inspect_untested_local_bin(bytes, base_filename, product_id, component);
+        }
+        if has_extension(base_filename, "exe") {
+            return Err(PackageError::LocalPackage(
+                "opaque Windows .exe updater cannot be extracted automatically; please supply a .bin or .zip firmware package".into(),
+            ));
+        }
+        if !has_extension(base_filename, "zip") {
+            return Err(PackageError::LocalPackage(
+                "unsupported local firmware file; please supply a .bin or .zip package".into(),
+            ));
+        }
+        Self::inspect_untested_local_zip(bytes, base_filename, product_id, model_code, component)
+    }
+
+    fn inspect_untested_local_bin(
+        bytes: &[u8],
+        base_filename: &str,
+        product_id: &str,
+        component: Component,
+    ) -> Result<Self, PackageError> {
+        if bytes.len() > MAX_ARCHIVE_MEMBER_SIZE {
+            return Err(PackageError::Size {
+                kind: "member",
+                expected: MAX_ARCHIVE_MEMBER_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let digest = hex::encode(Sha256::digest(bytes));
+        let version = parse_version_from_filename(base_filename).unwrap_or_else(|| "local".into());
+        Ok(Self {
+            info: PackageInfo {
+                model: Model::Kk3Max,
+                product_id: Some(product_id.to_owned()),
+                component,
+                version,
+                payload_size: bytes.len(),
+                payload_sha256: digest.clone(),
+                archive_sha256: digest,
+                source_url: LOCAL_SOURCE_URL.into(),
+                member: base_filename.to_owned(),
+                archive_selection: None,
+            },
+            payload: bytes.to_vec(),
+            bluetooth_version: None,
+        })
+    }
+
+    fn inspect_untested_local_zip(
+        bytes: &[u8],
+        base_filename: &str,
+        product_id: &str,
+        model_code: Option<&str>,
+        component: Component,
+    ) -> Result<Self, PackageError> {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        let mut bin_entries = Vec::new();
+        let mut exe_entries = Vec::new();
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index)?;
+            let name = entry.name()?.into_owned();
+            if is_ignored_zip_entry(&name) || entry.is_dir() {
+                continue;
+            }
+            if !entry.is_file() || entry.encrypted() || !is_regular_unix_mode(entry.unix_mode()) {
+                return Err(PackageError::InvalidMember);
+            }
+            if has_extension(&name, "bin") {
+                bin_entries.push((index, name));
+            } else if has_extension(&name, "exe") {
+                exe_entries.push((index, name));
+            }
+        }
+
+        if bin_entries.is_empty() {
+            if !exe_entries.is_empty() {
+                if component == Component::Bluetooth
+                    && exe_entries.len() == 1
+                    && let Some((payload, bt_ver, version)) =
+                        try_extract_local_bt_pe(&mut archive, exe_entries[0].0)?
+                {
+                    return Ok(Self {
+                        info: PackageInfo {
+                            model: Model::Kk3Max,
+                            product_id: Some(product_id.to_owned()),
+                            component,
+                            version,
+                            payload_size: payload.len(),
+                            payload_sha256: hex::encode(Sha256::digest(&payload)),
+                            archive_sha256: hex::encode(Sha256::digest(bytes)),
+                            source_url: LOCAL_SOURCE_URL.into(),
+                            member: exe_entries[0].1.clone(),
+                            archive_selection: None,
+                        },
+                        payload,
+                        bluetooth_version: Some(bt_ver),
+                    });
+                }
+                let names = format_member_names(&exe_entries);
+                return Err(PackageError::LocalPackage(format!(
+                    "opaque Windows .exe updater cannot be extracted automatically ({names}); please supply a .bin or .zip firmware package"
+                )));
+            }
+            return Err(PackageError::LocalPackage(
+                "ZIP archive contains no .bin firmware file".into(),
+            ));
+        }
+
+        let (selected_index, selected_name) =
+            select_bin_member(&bin_entries, product_id, model_code)?;
+        let payload = read_bounded_zip_entry(&mut archive, selected_index)?;
+        let version = parse_version_from_filename(&selected_name)
+            .or_else(|| parse_version_from_filename(base_filename))
+            .unwrap_or_else(|| "local".into());
+        Ok(Self {
+            info: PackageInfo {
+                model: Model::Kk3Max,
+                product_id: Some(product_id.to_owned()),
+                component,
+                version,
+                payload_size: payload.len(),
+                payload_sha256: hex::encode(Sha256::digest(&payload)),
+                archive_sha256: hex::encode(Sha256::digest(bytes)),
+                source_url: LOCAL_SOURCE_URL.into(),
+                member: selected_name,
+                archive_selection: None,
+            },
+            payload,
+            bluetooth_version: None,
         })
     }
 
@@ -504,15 +675,10 @@ fn validate_archive_selection(data: &ArchiveSelectionData) -> Result<(), Package
     {
         return Err(invalid("archive_revision"));
     }
-    parse_canonical_version(data.component, &data.version)?;
     let component_path = match data.component {
         Component::Main => "base",
         Component::Bluetooth => "bluetooth",
     };
-    let expected_path = format!(
-        "/kk3-max/{component_path}/v{}/{}",
-        data.version, data.archive
-    );
     if data.archive_size == 0
         || data.archive_size > MAX_ARCHIVE_SIZE as u64
         || data.member_size == 0
@@ -525,22 +691,379 @@ fn validate_archive_selection(data: &ArchiveSelectionData) -> Result<(), Package
         || data.source_url.len() > 2048
         || !data.source_url.starts_with("https://")
         || data.source_url.bytes().any(|byte| byte.is_ascii_control())
-        || !is_archive_filename(data.component, &data.version, &data.archive)
-        || !is_firmware_member(data.component, &data.version, &data.firmware_member)
-        || data.path != expected_path
     {
         return Err(invalid("record fields"));
     }
-    match (data.component, data.parser) {
-        (Component::Main, ArchiveParserKind::MainBinV1)
-            if data.member_size == data.payload_size
-                && data.member_sha256 == data.payload_sha256 => {}
-        (Component::Bluetooth, ArchiveParserKind::BluetoothPeV1)
-            if data.payload_size <= MAX_BLUETOOTH_PAYLOAD_SIZE as u64
-                && data.payload_size.is_multiple_of(512) => {}
-        _ => return Err(invalid("component/parser or payload bounds")),
+    match data.parser {
+        ArchiveParserKind::RawBinV1 => {
+            let product = data
+                .product_id
+                .as_deref()
+                .filter(|slug| valid_product_slug(slug))
+                .ok_or_else(|| invalid("product_id"))?;
+            if !valid_raw_version(&data.version) {
+                return Err(invalid("version"));
+            }
+            let expected_path = format!(
+                "/{product}/{component_path}/v{}/{}",
+                data.version, data.archive
+            );
+            if !valid_raw_archive_filename(&data.archive)
+                || !valid_raw_bin_member(&data.firmware_member)
+                || data.path != expected_path
+            {
+                return Err(invalid("record fields"));
+            }
+            if data.member_size != data.payload_size || data.member_sha256 != data.payload_sha256 {
+                return Err(invalid("component/parser or payload bounds"));
+            }
+        }
+        ArchiveParserKind::MainBinV1 | ArchiveParserKind::BluetoothPeV1 => {
+            if data.product_id.as_deref().is_some_and(|id| id != "kk3-max") {
+                return Err(invalid("product_id"));
+            }
+            parse_canonical_version(data.component, &data.version)?;
+            let expected_path = format!(
+                "/kk3-max/{component_path}/v{}/{}",
+                data.version, data.archive
+            );
+            if !is_archive_filename(data.component, &data.version, &data.archive)
+                || !is_firmware_member(data.component, &data.version, &data.firmware_member)
+                || data.path != expected_path
+            {
+                return Err(invalid("record fields"));
+            }
+            match (data.component, data.parser) {
+                (Component::Main, ArchiveParserKind::MainBinV1)
+                    if data.member_size == data.payload_size
+                        && data.member_sha256 == data.payload_sha256 => {}
+                (Component::Bluetooth, ArchiveParserKind::BluetoothPeV1)
+                    if data.payload_size <= MAX_BLUETOOTH_PAYLOAD_SIZE as u64
+                        && data.payload_size.is_multiple_of(512) => {}
+                _ => return Err(invalid("component/parser or payload bounds")),
+            }
+        }
     }
     Ok(())
+}
+
+fn valid_product_slug(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
+fn valid_raw_version(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value.split('.').all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                && part.bytes().any(|byte| byte.is_ascii_digit())
+        })
+}
+
+fn is_windows_reserved_char(character: char) -> bool {
+    matches!(
+        character,
+        '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+    )
+}
+
+fn is_windows_device_name(value: &str) -> bool {
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or(value)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.len() == 1
+                    && suffix
+                        .bytes()
+                        .next()
+                        .is_some_and(|digit| (b'1'..=b'9').contains(&digit))
+            })
+        })
+}
+
+fn valid_raw_archive_filename(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && value.to_ascii_lowercase().ends_with(".zip")
+        && !value.ends_with('.')
+        && !value.ends_with(' ')
+        && !value.chars().any(char::is_control)
+        && !value.chars().any(is_windows_reserved_char)
+        && !is_windows_device_name(value)
+}
+
+fn valid_raw_bin_member(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 1024
+        && !value.starts_with('/')
+        && !value.contains('\\')
+        && !value.ends_with('/')
+        && value.to_ascii_lowercase().ends_with(".bin")
+        && value.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.ends_with('.')
+                && !part.ends_with(' ')
+                && !is_windows_device_name(part)
+                && !part.chars().any(char::is_control)
+                && !part.chars().any(is_windows_reserved_char)
+        })
+}
+
+fn file_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(path)
+}
+
+fn has_extension(name: &str, ext: &str) -> bool {
+    file_basename(name)
+        .rsplit_once('.')
+        .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(ext))
+}
+
+fn is_ignored_zip_entry(name: &str) -> bool {
+    let normalized = name.replace('\\', "/");
+    normalized.starts_with("__MACOSX/")
+        || normalized.contains("/__MACOSX/")
+        || normalized
+            .rsplit('/')
+            .next()
+            .is_some_and(|base| base.starts_with("._"))
+}
+
+fn is_regular_unix_mode(mode: Option<u32>) -> bool {
+    mode.is_none_or(|m| {
+        let file_type = m & 0o170_000;
+        file_type == 0 || file_type == 0o100_000
+    })
+}
+
+fn read_bounded_zip_entry(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    index: usize,
+) -> Result<Vec<u8>, PackageError> {
+    let entry = archive.by_index(index)?;
+    if entry.size() > MAX_ARCHIVE_MEMBER_SIZE as u64 {
+        return Err(PackageError::Size {
+            kind: "member",
+            expected: MAX_ARCHIVE_MEMBER_SIZE,
+            actual: usize::try_from(entry.size()).unwrap_or(usize::MAX),
+        });
+    }
+    let mut data = Vec::new();
+    entry
+        .take(MAX_ARCHIVE_MEMBER_SIZE as u64 + 1)
+        .read_to_end(&mut data)?;
+    if data.is_empty() {
+        return Err(PackageError::LocalPackage(
+            "selected firmware member is empty".into(),
+        ));
+    }
+    if data.len() > MAX_ARCHIVE_MEMBER_SIZE {
+        return Err(PackageError::Size {
+            kind: "member",
+            expected: MAX_ARCHIVE_MEMBER_SIZE,
+            actual: data.len(),
+        });
+    }
+    Ok(data)
+}
+
+fn try_extract_local_bt_pe(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    index: usize,
+) -> Result<Option<(Vec<u8>, u16, String)>, PackageError> {
+    let exe = match read_bounded_zip_entry(archive, index) {
+        Ok(data) => data,
+        Err(PackageError::Size { .. } | PackageError::LocalPackage(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Ok(image) = PeFile32::parse(exe.as_slice()) else {
+        return Ok(None);
+    };
+    let Ok(identity) = pe_bytes(&image, &exe, 0x17_32d0, 16) else {
+        return Ok(None);
+    };
+    if identity != crate::version::BT_SIGNATURE {
+        return Ok(None);
+    }
+    let (Ok(version_bytes), Ok(length_bytes)) = (
+        pe_bytes(&image, &exe, 0x17_32e0, 2),
+        pe_bytes(&image, &exe, 0x17_32e4, 4),
+    ) else {
+        return Ok(None);
+    };
+    let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
+    let length = u32::from_le_bytes([
+        length_bytes[0],
+        length_bytes[1],
+        length_bytes[2],
+        length_bytes[3],
+    ]) as usize;
+    if length == 0 || length > MAX_BLUETOOTH_PAYLOAD_SIZE || !length.is_multiple_of(512) {
+        return Ok(None);
+    }
+    let Ok(payload) = pe_bytes(&image, &exe, 0x17_32f0, length) else {
+        return Ok(None);
+    };
+    let label = format!("{}.{:02}", version / 100, version % 100);
+    Ok(Some((payload.to_vec(), version, label)))
+}
+
+fn select_bin_member(
+    candidates: &[(usize, String)],
+    product_id: &str,
+    model_code: Option<&str>,
+) -> Result<(usize, String), PackageError> {
+    if candidates.len() == 1 {
+        return Ok(candidates[0].clone());
+    }
+    if candidates.is_empty() {
+        return Err(PackageError::LocalPackage(
+            "ZIP archive contains no .bin firmware file".into(),
+        ));
+    }
+    if let Some(code) = model_code.map(str::trim).filter(|code| !code.is_empty()) {
+        let matches = filter_by_token(candidates, code);
+        if matches.len() == 1 {
+            return Ok(matches[0].clone());
+        }
+        if matches.len() > 1 {
+            let names = format_member_names(candidates);
+            return Err(PackageError::LocalPackage(format!(
+                "ZIP archive has multiple .bin files matching model code {code} for {product_id}; cannot choose automatically (found: {names})"
+            )));
+        }
+    }
+    let id = product_id.trim();
+    if !id.is_empty() {
+        let matches = filter_by_token(candidates, id);
+        if matches.len() == 1 {
+            return Ok(matches[0].clone());
+        }
+    }
+    let names = format_member_names(candidates);
+    let hint = model_code
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map_or_else(
+            || product_id.to_owned(),
+            |code| format!("{product_id} / {code}"),
+        );
+    Err(PackageError::LocalPackage(format!(
+        "ZIP archive contains multiple .bin files and none uniquely matched {hint} (found: {names})"
+    )))
+}
+
+fn filter_by_token<'a>(candidates: &'a [(usize, String)], token: &str) -> Vec<&'a (usize, String)> {
+    let needle = token.to_ascii_lowercase();
+    let substring: Vec<_> = candidates
+        .iter()
+        .filter(|(_, name)| file_basename(name).to_ascii_lowercase().contains(&needle))
+        .collect();
+    if substring.len() <= 1 {
+        return substring;
+    }
+    let bounded: Vec<_> = substring
+        .iter()
+        .copied()
+        .filter(|(_, name)| {
+            contains_bounded_token(&file_basename(name).to_ascii_lowercase(), &needle)
+        })
+        .collect();
+    if bounded.is_empty() {
+        substring
+    } else {
+        bounded
+    }
+}
+
+fn contains_bounded_token(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    for start in 0..=hb.len() - nb.len() {
+        if &hb[start..start + nb.len()] == nb {
+            let left_ok = start == 0 || !hb[start - 1].is_ascii_alphanumeric();
+            let right_ok =
+                start + nb.len() == hb.len() || !hb[start + nb.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn format_member_names(entries: &[(usize, String)]) -> String {
+    entries
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn parse_version_from_filename(filename: &str) -> Option<String> {
+    let base = file_basename(filename);
+    let stem = base.rfind('.').map_or(base, |dot| &base[..dot]);
+    let bytes = stem.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if !matches!(b, b'v' | b'V') {
+            continue;
+        }
+        let preceded_by_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if !preceded_by_boundary {
+            continue;
+        }
+        let rest = &stem[i + 1..];
+        let rest_bytes = rest.as_bytes();
+        let mut end = 0;
+        let mut has_digit = false;
+        while end < rest_bytes.len() {
+            let c = rest_bytes[end];
+            if c.is_ascii_digit() {
+                has_digit = true;
+                end += 1;
+            } else if c == b'.'
+                && has_digit
+                && rest_bytes.get(end + 1).is_some_and(u8::is_ascii_digit)
+            {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if !has_digit {
+            continue;
+        }
+        if let Some(&letter) = rest_bytes.get(end)
+            && letter.is_ascii_lowercase()
+            && rest_bytes
+                .get(end + 1)
+                .is_none_or(|next| !next.is_ascii_alphanumeric())
+        {
+            end += 1;
+        }
+        return Some(rest[..end].to_owned());
+    }
+    None
 }
 
 fn parse_canonical_version(
@@ -749,6 +1272,7 @@ mod tests {
         ArchiveSelection::try_from(ArchiveSelectionData {
             archive_revision: "0123456789012345678901234567890123456789".into(),
             path: "/kk3-max/base/v3.1/GuliKit_NS39_V3.1.zip".into(),
+            product_id: None,
             component: Component::Main,
             version: "3.1".into(),
             archive: "GuliKit_NS39_V3.1.zip".into(),
@@ -769,6 +1293,7 @@ mod tests {
         ArchiveSelection::try_from(ArchiveSelectionData {
             archive_revision: "0123456789012345678901234567890123456789".into(),
             path: "/kk3-max/bluetooth/v3.24/NS38_NS39_BT_V3.24.zip".into(),
+            product_id: None,
             component: Component::Bluetooth,
             version: "3.24".into(),
             archive: "NS38_NS39_BT_V3.24.zip".into(),
@@ -902,6 +1427,7 @@ mod tests {
             let data = ArchiveSelectionData {
                 archive_revision: "0123456789012345678901234567890123456789".into(),
                 path: format!("/kk3-max/{component_path}/v{version}/{filename}"),
+                product_id: None,
                 component,
                 version: version.into(),
                 archive: filename.into(),
@@ -970,6 +1496,7 @@ mod tests {
     fn legacy_package_info_omits_optional_archive_selection() {
         let info = PackageInfo {
             model: Model::Kk3Max,
+            product_id: None,
             component: Component::Main,
             version: "5.9".into(),
             payload_size: 1,
@@ -1062,6 +1589,328 @@ mod tests {
         assert!(matches!(
             extract_bluetooth_payload(b"not a PE executable", &RELEASES[1]),
             Err(PackageError::Executable(_))
+        ));
+    }
+
+    fn zip_members(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn raw_bin_selection(
+        product: &str,
+        component: Component,
+        version: &str,
+        archive_name: &str,
+        member_name: &str,
+        archive: &[u8],
+        member: &[u8],
+    ) -> ArchiveSelection {
+        let component_path = match component {
+            Component::Main => "base",
+            Component::Bluetooth => "bluetooth",
+        };
+        ArchiveSelection::try_from(ArchiveSelectionData {
+            archive_revision: "0123456789abcdef0123456789abcdef01234567".into(),
+            path: format!("/{product}/{component_path}/v{version}/{archive_name}"),
+            product_id: Some(product.into()),
+            component,
+            version: version.into(),
+            archive: archive_name.into(),
+            archive_size: archive.len() as u64,
+            archive_sha256: hex::encode(Sha256::digest(archive)),
+            firmware_member: member_name.into(),
+            member_size: member.len() as u64,
+            member_sha256: hex::encode(Sha256::digest(member)),
+            payload_size: member.len() as u64,
+            payload_sha256: hex::encode(Sha256::digest(member)),
+            source_url: "https://www.gulikit.com/newsinfo/887152.html".into(),
+            parser: ArchiveParserKind::RawBinV1,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn raw_bin_v1_verifies_non_kk3_archive_records_and_round_trips_product_id() {
+        let member = b"raw kk3 pro firmware payload";
+        let archive = zip_member("NS38_KK3_PRO_V5.8.bin", member);
+        let selection = raw_bin_selection(
+            "kk3-pro",
+            Component::Main,
+            "5.8",
+            "KK3_NS38_NS39_V5.8.zip",
+            "NS38_KK3_PRO_V5.8.bin",
+            &archive,
+            member,
+        );
+        let package = VerifiedPackage::inspect_selected(&archive, &selection).unwrap();
+        assert_eq!(package.payload(), member);
+        assert_eq!(package.info().product_id.as_deref(), Some("kk3-pro"));
+        assert!(package.info().matches_archive_selection(&selection));
+
+        // Ensure mismatched product_id breaks matches_archive_selection.
+        let mut wrong_info = package.info().clone();
+        wrong_info.product_id = Some("tt-max".into());
+        assert!(!wrong_info.matches_archive_selection(&selection));
+
+        // JSON round-trip preserves product_id for RawBinV1.
+        let encoded = serde_json::to_value(package.info()).unwrap();
+        assert_eq!(encoded["product_id"], "kk3-pro");
+        let decoded: PackageInfo = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.matches_archive_selection(&selection));
+
+        // Also accepts nested .BIN member and alphanumeric version for Bluetooth.
+        let bt_member = b"raw bt firmware";
+        let bt_archive = zip_member("nested/board.BIN", bt_member);
+        let bt_selection = raw_bin_selection(
+            "hyperlink-2-pc05",
+            Component::Bluetooth,
+            "00.00.7E.10",
+            "Hyperlink2_V00.00.7E.10.zip",
+            "nested/board.BIN",
+            &bt_archive,
+            bt_member,
+        );
+        let bt_pkg = VerifiedPackage::inspect_selected(&bt_archive, &bt_selection).unwrap();
+        assert_eq!(bt_pkg.payload(), bt_member);
+        assert_eq!(
+            bt_pkg.info().product_id.as_deref(),
+            Some("hyperlink-2-pc05")
+        );
+    }
+
+    #[test]
+    fn raw_bin_v1_rejects_missing_product_id_or_unsafe_member_paths() {
+        let member = b"raw";
+        let archive = zip_member("board.bin", member);
+        let valid = raw_bin_selection(
+            "tt-max",
+            Component::Main,
+            "2.0",
+            "TT_MAX_V2.0.zip",
+            "board.bin",
+            &archive,
+            member,
+        )
+        .data()
+        .clone();
+
+        let mut missing_product = valid.clone();
+        missing_product.product_id = None;
+        assert!(ArchiveSelection::try_from(missing_product).is_err());
+
+        let mut wrong_path = valid.clone();
+        wrong_path.path = "/other/base/v2.0/TT_MAX_V2.0.zip".into();
+        assert!(ArchiveSelection::try_from(wrong_path).is_err());
+
+        let mut traversal = valid.clone();
+        traversal.firmware_member = "../board.bin".into();
+        assert!(ArchiveSelection::try_from(traversal).is_err());
+
+        let mut non_bin = valid;
+        non_bin.firmware_member = "updater.exe".into();
+        assert!(ArchiveSelection::try_from(non_bin).is_err());
+    }
+
+    #[test]
+    fn legacy_json_without_product_id_deserializes_with_none() {
+        let json = serde_json::json!({
+            "model": "kk3-max",
+            "component": "main",
+            "version": "5.9",
+            "payload_size": 1,
+            "payload_sha256": "00".repeat(32),
+            "archive_sha256": "00".repeat(32),
+            "source_url": "https://www.gulikit.com/",
+            "member": "NS39_KK3_MAX_V5.9.bin"
+        });
+        let info: PackageInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(info.product_id, None);
+        let encoded = serde_json::to_value(&info).unwrap();
+        assert!(encoded.get("product_id").is_none());
+    }
+
+    #[test]
+    fn inspect_untested_local_handles_raw_bin_and_single_bin_zip() {
+        let raw = b"raw local firmware image";
+        let pkg = VerifiedPackage::inspect_untested_local(
+            raw,
+            "Hyperlink2_PC05_V2.0.bin",
+            "pc05",
+            Some("PC05"),
+            Component::Main,
+        )
+        .unwrap();
+        assert_eq!(pkg.payload(), raw);
+        assert_eq!(pkg.info().product_id.as_deref(), Some("pc05"));
+        assert_eq!(pkg.info().version, "2.0");
+        assert_eq!(pkg.info().source_url, "local://untested");
+
+        let no_ver = VerifiedPackage::inspect_untested_local(
+            raw,
+            "custom_firmware.bin",
+            "ns35",
+            Some("NS35"),
+            Component::Main,
+        )
+        .unwrap();
+        assert_eq!(no_ver.info().version, "local");
+
+        let zip = zip_members(&[
+            ("__MACOSX/._Dock_NS35_V05.bin", b"appledouble"),
+            ("._hidden.bin", b"appledouble"),
+            ("Dock_NS35_V05.bin", raw),
+        ]);
+        let zip_pkg = VerifiedPackage::inspect_untested_local(
+            &zip,
+            "dock.zip",
+            "ns35",
+            Some("NS35"),
+            Component::Main,
+        )
+        .unwrap();
+        assert_eq!(zip_pkg.payload(), raw);
+        assert_eq!(zip_pkg.info().member, "Dock_NS35_V05.bin");
+        assert_eq!(zip_pkg.info().version, "05");
+        assert_eq!(
+            zip_pkg.info().archive_sha256,
+            hex::encode(Sha256::digest(&zip))
+        );
+    }
+
+    #[test]
+    fn inspect_untested_local_disambiguates_multi_bin_zip_by_model_code() {
+        let ns38_bytes = b"kk3 pro payload";
+        let ns39_bytes = b"kk3 max payload";
+        let archive = zip_members(&[
+            ("NS38_KK3_PRO_V5.8.bin", ns38_bytes),
+            ("NS39_KK3_MAX_V5.9.bin", ns39_bytes),
+            ("__MACOSX/._NS38_KK3_PRO_V5.8.bin", b"junk"),
+        ]);
+
+        let pro = VerifiedPackage::inspect_untested_local(
+            &archive,
+            "KK3_NS38_NS39_V5.9.zip",
+            "ns38",
+            Some("NS38"),
+            Component::Main,
+        )
+        .unwrap();
+        assert_eq!(pro.payload(), ns38_bytes);
+        assert_eq!(pro.info().member, "NS38_KK3_PRO_V5.8.bin");
+        assert_eq!(pro.info().version, "5.8");
+
+        let max = VerifiedPackage::inspect_untested_local(
+            &archive,
+            "KK3_NS38_NS39_V5.9.zip",
+            "ns39",
+            Some("ns39"),
+            Component::Main,
+        )
+        .unwrap();
+        assert_eq!(max.payload(), ns39_bytes);
+        assert_eq!(max.info().member, "NS39_KK3_MAX_V5.9.bin");
+        assert_eq!(max.info().version, "5.9");
+
+        // Token boundary keeps NS09 from matching NS09T when both exist.
+        let ns09_archive = zip_members(&[("NS09_V2.0.bin", b"ns09"), ("NS09T_V2.0.bin", b"ns09t")]);
+        let ns09 = VerifiedPackage::inspect_untested_local(
+            &ns09_archive,
+            "bundle.zip",
+            "kingkong-2",
+            Some("NS09"),
+            Component::Main,
+        )
+        .unwrap();
+        assert_eq!(ns09.payload(), b"ns09");
+
+        // Ambiguous / unmatched multi-BIN ZIP lists the discovered .bin members.
+        let err = VerifiedPackage::inspect_untested_local(
+            &archive,
+            "KK3_NS38_NS39_V5.9.zip",
+            "ns68",
+            Some("NS68"),
+            Component::Main,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("NS38_KK3_PRO_V5.8.bin"), "{err}");
+        assert!(err.contains("NS39_KK3_MAX_V5.9.bin"), "{err}");
+    }
+
+    #[test]
+    fn inspect_untested_local_rejects_opaque_exe_only_zip_and_accepts_known_bt_pe() {
+        let opaque_zip = zip_member("GuliKit_Updater.exe", b"MZ opaque windows updater");
+        let err = VerifiedPackage::inspect_untested_local(
+            &opaque_zip,
+            "updater.zip",
+            "ns68",
+            Some("NS68"),
+            Component::Main,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(".exe"), "{err}");
+        assert!(err.contains(".bin"), "{err}");
+
+        let bt_err = VerifiedPackage::inspect_untested_local(
+            &opaque_zip,
+            "updater.zip",
+            "ns68",
+            Some("NS68"),
+            Component::Bluetooth,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(bt_err.contains("opaque Windows .exe"), "{bt_err}");
+
+        // Known BluetoothPeV1 layout inside a local ZIP succeeds for Bluetooth.
+        let pe = synthetic_bt_pe(507, 512);
+        let bt_zip = zip_member("GuliKit_NS38_NS39_NS59_BT_V5.07.exe", &pe);
+        let bt_pkg = VerifiedPackage::inspect_untested_local(
+            &bt_zip,
+            "GuliKit_NS38_NS39_NS59_BT_V5.07.zip",
+            "ns38",
+            Some("NS38"),
+            Component::Bluetooth,
+        )
+        .unwrap();
+        assert_eq!(bt_pkg.info().version, "5.07");
+        assert_eq!(bt_pkg.payload(), &pe[0x4f0..0x4f0 + 512]);
+        assert_eq!(bt_pkg.bluetooth_version(), Some(507));
+    }
+
+    #[test]
+    fn inspect_untested_local_rejects_empty_and_encrypted_or_symlink_members() {
+        assert!(
+            VerifiedPackage::inspect_untested_local(
+                b"",
+                "fw.bin",
+                "ns38",
+                Some("NS38"),
+                Component::Main
+            )
+            .is_err()
+        );
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .add_symlink("link.bin", "target.bin", SimpleFileOptions::default())
+            .unwrap();
+        let symlink_zip = writer.finish().unwrap().into_inner();
+        assert!(matches!(
+            VerifiedPackage::inspect_untested_local(
+                &symlink_zip,
+                "symlink.zip",
+                "ns38",
+                Some("NS38"),
+                Component::Main,
+            ),
+            Err(PackageError::InvalidMember)
         ));
     }
 }
