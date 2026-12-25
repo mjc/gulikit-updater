@@ -140,7 +140,11 @@ fn native_backend_accepts_untested_products_and_local_packages() {
             );
         }
 
-        let bin_name = format!("{}_V2.0.bin", product.model_code.unwrap_or(product.id));
+        let bin_name = if component == Component::Bluetooth {
+            format!("{}_BT_V2.0.bin", product.model_code.unwrap_or(product.id))
+        } else {
+            format!("{}_V2.0.bin", product.model_code.unwrap_or(product.id))
+        };
         let bin_path = directory.path().join(&bin_name);
         std::fs::write(&bin_path, b"untested-firmware-payload").unwrap();
         let Event::Package { path, info } =

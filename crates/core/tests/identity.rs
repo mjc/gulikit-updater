@@ -1,9 +1,10 @@
 use gulikit_core::{
     identity::{
         ConnectionMode, DeviceCatalog, DeviceIdentification, FlashSupport, IdentificationReport,
-        ProductCategory, SHARED_RUNTIME_SWITCH_PRO_USB, SHARED_RUNTIME_XINPUT_USB,
-        SHARED_RUNTIME_ZHIXU_USB, SHARED_UPDATE_BLUETOOTH_USB, SHARED_UPDATE_MAIN_USB,
-        UsbDeviceObservation, identify_connected, rebind_update_attachment,
+        PostFlashBehavior, ProductCategory, SHARED_RUNTIME_SWITCH_PRO_USB,
+        SHARED_RUNTIME_XINPUT_USB, SHARED_RUNTIME_ZHIXU_USB, SHARED_UPDATE_BLUETOOTH_USB,
+        SHARED_UPDATE_MAIN_USB, UpdateTransport, UsbDeviceObservation, VersionReadbackSource,
+        VolumeMatchRule, identify_connected, rebind_update_attachment,
         update_attachment_requires_fresh_binding,
     },
     profile::{
@@ -520,4 +521,736 @@ fn transitioning_from_runtime_to_update_attachment_never_assumes_same_physical_u
         swapped_binding.update_identification.flash_support(),
         FlashSupport::Unsupported
     );
+}
+
+struct ExpectedComponentSpec {
+    id: &'static str,
+    component: ComponentKind,
+    transport: UpdateTransport,
+    volume_rule: Option<VolumeMatchRule>,
+    readback: VersionReadbackSource,
+    post_flash: PostFlashBehavior,
+    prereq: Option<&'static str>,
+    calibration: Option<&'static str>,
+    allows_missing: bool,
+}
+
+const EXPECTED_ES_CAL: Option<&str> = Some("Hold L + R + D-pad Left + B for 6 seconds");
+const EXPECTED_NEW_A_CAL: Option<&str> = Some("Hold L + R + D-pad Left + A for 6 seconds");
+const EXPECTED_KK2_CAL: Option<&str> = Some("Hold L + R + D-pad Left + A until it vibrates");
+
+const EXPECTED_SPECS: &[ExpectedComponentSpec] = &[
+    ExpectedComponentSpec {
+        id: "ns39",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::RequiredGuliTxt,
+        post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+        prereq: None,
+        calibration: EXPECTED_NEW_A_CAL,
+        allows_missing: false,
+    },
+    ExpectedComponentSpec {
+        id: "ns39",
+        component: ComponentKind::Bluetooth,
+        transport: UpdateTransport::VendorScsiBot,
+        volume_rule: None,
+        readback: VersionReadbackSource::VendorScsiF1,
+        post_flash: PostFlashBehavior::PowerCycleAndReenter,
+        prereq: None,
+        calibration: None,
+        allows_missing: false,
+    },
+    ExpectedComponentSpec {
+        id: "ns38",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::OptionalDriveFile,
+        post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+        prereq: None,
+        calibration: EXPECTED_NEW_A_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "ns38",
+        component: ComponentKind::Bluetooth,
+        transport: UpdateTransport::VendorScsiBot,
+        volume_rule: None,
+        readback: VersionReadbackSource::VendorScsiF1,
+        post_flash: PostFlashBehavior::PowerCycleAndReenter,
+        prereq: None,
+        calibration: None,
+        allows_missing: false,
+    },
+    ExpectedComponentSpec {
+        id: "ns37",
+        component: ComponentKind::Bluetooth,
+        transport: UpdateTransport::VendorScsiBot,
+        volume_rule: None,
+        readback: VersionReadbackSource::VendorScsiF1,
+        post_flash: PostFlashBehavior::PowerCycleAndReenter,
+        prereq: None,
+        calibration: None,
+        allows_missing: false,
+    },
+    ExpectedComponentSpec {
+        id: "ns09t",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::OptionalDriveFile,
+        post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+        prereq: None,
+        calibration: EXPECTED_NEW_A_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "ns09t",
+        component: ComponentKind::Bluetooth,
+        transport: UpdateTransport::VendorScsiBot,
+        volume_rule: None,
+        readback: VersionReadbackSource::VendorScsiF1,
+        post_flash: PostFlashBehavior::PowerCycleAndReenter,
+        prereq: None,
+        calibration: None,
+        allows_missing: false,
+    },
+    ExpectedComponentSpec {
+        id: "kingkong-2",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::OptionalDriveFile,
+        post_flash: PostFlashBehavior::AutoDisconnectOnly,
+        prereq: None,
+        calibration: EXPECTED_KK2_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "kingkong-2",
+        component: ComponentKind::Bluetooth,
+        transport: UpdateTransport::VendorScsiBot,
+        volume_rule: None,
+        readback: VersionReadbackSource::VendorScsiF1,
+        post_flash: PostFlashBehavior::PowerCycleAndReenter,
+        prereq: Some("3.6"),
+        calibration: None,
+        allows_missing: false,
+    },
+    ExpectedComponentSpec {
+        id: "kingkong-2-pro",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::OptionalDriveFile,
+        post_flash: PostFlashBehavior::AutoDisconnectOnly,
+        prereq: None,
+        calibration: EXPECTED_KK2_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "kingkong-2-pro",
+        component: ComponentKind::Bluetooth,
+        transport: UpdateTransport::VendorScsiBot,
+        volume_rule: None,
+        readback: VersionReadbackSource::VendorScsiF1,
+        post_flash: PostFlashBehavior::PowerCycleAndReenter,
+        prereq: Some("3.6"),
+        calibration: None,
+        allows_missing: false,
+    },
+    ExpectedComponentSpec {
+        id: "zen-pro",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::OptionalDriveFile,
+        post_flash: PostFlashBehavior::AutoDisconnectOnly,
+        prereq: None,
+        calibration: EXPECTED_KK2_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "zen-pro",
+        component: ComponentKind::Bluetooth,
+        transport: UpdateTransport::VendorScsiBot,
+        volume_rule: None,
+        readback: VersionReadbackSource::VendorScsiF1,
+        post_flash: PostFlashBehavior::PowerCycleAndReenter,
+        prereq: Some("3.6"),
+        calibration: None,
+        allows_missing: false,
+    },
+    ExpectedComponentSpec {
+        id: "kingkong-original",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::OptionalDriveFile,
+        post_flash: PostFlashBehavior::AutoDisconnectOnly,
+        prereq: None,
+        calibration: EXPECTED_KK2_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "kingkong-pro-original",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::OptionalDriveFile,
+        post_flash: PostFlashBehavior::AutoDisconnectOnly,
+        prereq: None,
+        calibration: EXPECTED_KK2_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "ns68",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::OptionalDriveFile,
+        post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+        prereq: None,
+        calibration: EXPECTED_NEW_A_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "ns68",
+        component: ComponentKind::Bluetooth,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit BT")),
+        readback: VersionReadbackSource::NoneOnVolume,
+        post_flash: PostFlashBehavior::AutoDisconnectOnly,
+        prereq: None,
+        calibration: None,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "ns69",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::OptionalDriveFile,
+        post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+        prereq: None,
+        calibration: EXPECTED_NEW_A_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "ns69",
+        component: ComponentKind::Bluetooth,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit BT")),
+        readback: VersionReadbackSource::NoneOnVolume,
+        post_flash: PostFlashBehavior::AutoDisconnectOnly,
+        prereq: None,
+        calibration: None,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "es",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Prefix("GuliKit")),
+        readback: VersionReadbackSource::GuliTxtOrVolumeLabel,
+        post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+        prereq: None,
+        calibration: EXPECTED_ES_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "es-pro",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Prefix("GuliKit")),
+        readback: VersionReadbackSource::GuliTxtOrVolumeLabel,
+        post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+        prereq: None,
+        calibration: EXPECTED_ES_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "es-max",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Prefix("GuliKit")),
+        readback: VersionReadbackSource::GuliTxtOrVolumeLabel,
+        post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+        prereq: None,
+        calibration: EXPECTED_ES_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "ns18",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::OptionalDriveFile,
+        post_flash: PostFlashBehavior::AutoDisconnectOnly,
+        prereq: None,
+        calibration: EXPECTED_KK2_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "ns19",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::OptionalDriveFile,
+        post_flash: PostFlashBehavior::AutoDisconnectOnly,
+        prereq: None,
+        calibration: EXPECTED_KK2_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "ns58",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Prefix("GuliKit")),
+        readback: VersionReadbackSource::GuliTxtOrVolumeLabel,
+        post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+        prereq: None,
+        calibration: EXPECTED_NEW_A_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "ns59",
+        component: ComponentKind::Main,
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+        readback: VersionReadbackSource::OptionalDriveFile,
+        post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+        prereq: None,
+        calibration: EXPECTED_NEW_A_CAL,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "ns59",
+        component: ComponentKind::Bluetooth,
+        transport: UpdateTransport::VendorScsiBot,
+        volume_rule: None,
+        readback: VersionReadbackSource::VendorScsiF1,
+        post_flash: PostFlashBehavior::PowerCycleAndReenter,
+        prereq: None,
+        calibration: None,
+        allows_missing: false,
+    },
+    ExpectedComponentSpec {
+        id: "ns36",
+        component: ComponentKind::Other(Cow::Borrowed("adapter")),
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Prefix("GuliKit")),
+        readback: VersionReadbackSource::GuliTxtOrVolumeLabel,
+        post_flash: PostFlashBehavior::AutoDisconnectOnly,
+        prereq: None,
+        calibration: None,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "pc05",
+        component: ComponentKind::Other(Cow::Borrowed("receiver")),
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("GuliKitPC05")),
+        readback: VersionReadbackSource::NoneOnVolume,
+        post_flash: PostFlashBehavior::AutoDisconnectOnly,
+        prereq: None,
+        calibration: None,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "kk3-hyperlink-adapter",
+        component: ComponentKind::Other(Cow::Borrowed("adapter")),
+        transport: UpdateTransport::MassStorageVolume,
+        volume_rule: Some(VolumeMatchRule::Exact("Gulikit Dg3")),
+        readback: VersionReadbackSource::NoneOnVolume,
+        post_flash: PostFlashBehavior::AutoDisconnectOnly,
+        prereq: None,
+        calibration: None,
+        allows_missing: true,
+    },
+    ExpectedComponentSpec {
+        id: "ns35",
+        component: ComponentKind::Other(Cow::Borrowed("dock")),
+        transport: UpdateTransport::VendorUsbControl,
+        volume_rule: None,
+        readback: VersionReadbackSource::Unavailable,
+        post_flash: PostFlashBehavior::VendorControlOnly,
+        prereq: None,
+        calibration: None,
+        allows_missing: false,
+    },
+];
+
+#[test]
+fn component_specs_encode_verified_transport_readback_post_flash_and_calibration_for_all_22_products()
+ {
+    let catalog = DeviceCatalog::shared();
+    let mut checked_products = BTreeSet::new();
+    for expected in EXPECTED_SPECS {
+        checked_products.insert(expected.id);
+        let entry = catalog.get(expected.id).expect("catalog product exists");
+        let spec = entry
+            .components
+            .iter()
+            .find(|c| c.component == expected.component)
+            .unwrap_or_else(|| panic!("missing {:?} on {}", expected.component, expected.id));
+        assert_eq!(
+            spec.transport, expected.transport,
+            "{} {}",
+            expected.id, expected.component
+        );
+        assert_eq!(
+            spec.volume_rule, expected.volume_rule,
+            "{} {}",
+            expected.id, expected.component
+        );
+        assert_eq!(
+            spec.version_readback, expected.readback,
+            "{} {}",
+            expected.id, expected.component
+        );
+        assert_eq!(
+            spec.post_flash, expected.post_flash,
+            "{} {}",
+            expected.id, expected.component
+        );
+        assert_eq!(
+            spec.prerequisite_main_version, expected.prereq,
+            "{} {}",
+            expected.id, expected.component
+        );
+        assert_eq!(
+            spec.post_update_calibration, expected.calibration,
+            "{} {}",
+            expected.id, expected.component
+        );
+        assert_eq!(
+            spec.allows_missing_version_file(),
+            expected.allows_missing,
+            "{} {}",
+            expected.id,
+            expected.component
+        );
+    }
+    assert_eq!(checked_products.len(), 22);
+}
+
+const VALID_ARCHIVE_FILENAMES: &[(&str, ComponentKind, &str)] = &[
+    ("ns39", ComponentKind::Main, "NS39_KK3_MAX_V5.9.bin"),
+    ("ns39", ComponentKind::Main, "GuliKit_NS39_V3.1.bin"),
+    ("ns39", ComponentKind::Main, "GuliKit_NS39_V3.6.bin"),
+    (
+        "ns39",
+        ComponentKind::Bluetooth,
+        "GuliKit_NS38_NS39_NS59_BT_V5.07.exe",
+    ),
+    (
+        "ns39",
+        ComponentKind::Bluetooth,
+        "GuliKit_NS38_NS39_BT_V3.24.exe",
+    ),
+    ("ns39", ComponentKind::Bluetooth, "NS39_BT_V3.23.exe"),
+    ("ns38", ComponentKind::Main, "NS38_KK3_PRO_V5.8.bin"),
+    (
+        "ns38",
+        ComponentKind::Bluetooth,
+        "GuliKit_NS38_NS39_NS59_BT_V5.07.exe",
+    ),
+    (
+        "ns38",
+        ComponentKind::Bluetooth,
+        "GuliKit_NS38_NS39_BT_V3.24.exe",
+    ),
+    (
+        "ns37",
+        ComponentKind::Bluetooth,
+        "GuliKit_KK3_NS37_BT_V3.23.exe",
+    ),
+    ("ns09t", ComponentKind::Main, "NS09T_KK2T_V5.8.bin"),
+    ("ns09t", ComponentKind::Bluetooth, "KK2T_NS09T_BT_V6.06.exe"),
+    ("kingkong-2", ComponentKind::Main, "NS08_V5.1.bin"),
+    (
+        "kingkong-2",
+        ComponentKind::Bluetooth,
+        "GuliKit_KingKong2_NS08_NS09_V1.19.exe",
+    ),
+    ("kingkong-2-pro", ComponentKind::Main, "NS09_V5.1.bin"),
+    (
+        "kingkong-2-pro",
+        ComponentKind::Bluetooth,
+        "GuliKit_KingKong2_NS08_NS09_V1.19.exe",
+    ),
+    ("zen-pro", ComponentKind::Main, "NS09_V5.1.bin"),
+    (
+        "zen-pro",
+        ComponentKind::Bluetooth,
+        "GuliKit_KingKong2_NS08_NS09_V1.19.exe",
+    ),
+    ("kingkong-original", ComponentKind::Main, "NS08_V5.1.bin"),
+    (
+        "kingkong-pro-original",
+        ComponentKind::Main,
+        "NS09_V5.1.bin",
+    ),
+    ("ns68", ComponentKind::Main, "NS68_TT-PRO_V7.9.bin"),
+    ("ns68", ComponentKind::Bluetooth, "NS69_NS68_BT_V05.bin"),
+    ("ns69", ComponentKind::Main, "NS69_TT-MAX_V7.9.bin"),
+    ("ns69", ComponentKind::Bluetooth, "NS69_NS68_BT_V05.bin"),
+    ("es", ComponentKind::Main, "ES_V4.6.bin"),
+    ("es-pro", ComponentKind::Main, "ES_PRO_V4.6.bin"),
+    ("es-max", ComponentKind::Main, "ES_MAX_V4.6.bin"),
+    ("ns18", ComponentKind::Main, "NS18_V1.3.bin"),
+    ("ns19", ComponentKind::Main, "NS19_V1.3.bin"),
+    ("ns58", ComponentKind::Main, "NS58_Elves2_V3.7.bin"),
+    ("ns59", ComponentKind::Main, "NS59_Elves2_Pro_V5.8.bin"),
+    (
+        "ns59",
+        ComponentKind::Bluetooth,
+        "GuliKit_NS38_NS39_NS59_BT_V5.07.exe",
+    ),
+    (
+        "ns36",
+        ComponentKind::Other(Cow::Borrowed("adapter")),
+        "NS36_V3.4.bin",
+    ),
+    (
+        "pc05",
+        ComponentKind::Other(Cow::Borrowed("receiver")),
+        "PC05_V2.0.bin",
+    ),
+    (
+        "kk3-hyperlink-adapter",
+        ComponentKind::Other(Cow::Borrowed("adapter")),
+        "KK3_Hyperlink_Adapter_V1.1.bin",
+    ),
+    (
+        "ns35",
+        ComponentKind::Other(Cow::Borrowed("dock")),
+        "NS35_V00.00.7E.10.bin",
+    ),
+];
+
+const REJECTED_FILENAMES: &[(&str, ComponentKind, &str)] = &[
+    ("ns38", ComponentKind::Main, "NS39_KK3_MAX_V5.9.bin"),
+    ("ns39", ComponentKind::Main, "NS38_KK3_PRO_V5.8.bin"),
+    ("es", ComponentKind::Main, "ES_PRO_V4.6.bin"),
+    ("es", ComponentKind::Main, "ES_MAX_V4.6.bin"),
+    ("es-pro", ComponentKind::Main, "ES_V4.6.bin"),
+    ("es-pro", ComponentKind::Main, "ES_MAX_V4.6.bin"),
+    ("es-max", ComponentKind::Main, "ES_PRO_V4.6.bin"),
+    ("kingkong-2-pro", ComponentKind::Main, "NS08_V5.1.bin"),
+    ("kingkong-2", ComponentKind::Main, "NS09_V5.1.bin"),
+    ("kingkong-2", ComponentKind::Main, "NS09T_KK2T_V5.8.bin"),
+    ("kingkong-2", ComponentKind::Bluetooth, "NS08_V5.1.bin"),
+    ("kingkong-2-pro", ComponentKind::Bluetooth, "NS09_V5.1.bin"),
+    ("ns69", ComponentKind::Main, "NS69_NS68_BT_V05.bin"),
+    ("ns68", ComponentKind::Main, "NS69_NS68_BT_V05.bin"),
+    ("ns69", ComponentKind::Bluetooth, "NS69_TT-MAX_V7.9.bin"),
+    (
+        "ns68",
+        ComponentKind::Bluetooth,
+        "GuliKit_NS38_NS39_NS59_BT_V5.07.exe",
+    ),
+    (
+        "ns69",
+        ComponentKind::Bluetooth,
+        "GuliKit_NS38_NS39_NS59_BT_V5.07.exe",
+    ),
+    ("ns58", ComponentKind::Main, "NS59_Elves2_Pro_V5.8.bin"),
+    ("ns59", ComponentKind::Main, "NS58_Elves2_V3.7.bin"),
+    ("ns18", ComponentKind::Main, "NS19_V1.3.bin"),
+    ("ns19", ComponentKind::Main, "NS18_V1.3.bin"),
+    (
+        "kk3-hyperlink-adapter",
+        ComponentKind::Other(Cow::Borrowed("adapter")),
+        "PC05_V2.0.bin",
+    ),
+    (
+        "pc05",
+        ComponentKind::Other(Cow::Borrowed("receiver")),
+        "KK3_Hyperlink_Adapter_V1.1.bin",
+    ),
+    (
+        "ns35",
+        ComponentKind::Other(Cow::Borrowed("dock")),
+        "NS36_V3.4.bin",
+    ),
+    (
+        "ns36",
+        ComponentKind::Other(Cow::Borrowed("adapter")),
+        "NS35_V00.00.7E.10.bin",
+    ),
+    ("ns39", ComponentKind::Bluetooth, "NS39_KK3_MAX_V5.9.bin"),
+    (
+        "ns37",
+        ComponentKind::Bluetooth,
+        "GuliKit_NS38_NS39_NS59_BT_V5.07.exe",
+    ),
+];
+
+#[test]
+fn filename_rules_accept_real_archive_files_and_reject_mismatches_across_all_22_products() {
+    let catalog = DeviceCatalog::shared();
+    let spec_for = |id: &str, component: &ComponentKind| {
+        catalog
+            .get(id)
+            .unwrap()
+            .components
+            .iter()
+            .find(|c| &c.component == component)
+            .unwrap()
+    };
+
+    for (id, component, filename) in VALID_ARCHIVE_FILENAMES {
+        let spec = spec_for(id, component);
+        assert!(
+            spec.check_firmware_filename(filename).is_ok(),
+            "{filename} should pass for {id} {component}: {:?}",
+            spec.check_firmware_filename(filename)
+        );
+    }
+
+    assert!(
+        spec_for("ns38", &ComponentKind::Main)
+            .check_firmware_filename("/tmp/ns39_folder/NS38_KK3_PRO_V5.8.bin")
+            .is_ok()
+    );
+
+    for (id, component, filename) in REJECTED_FILENAMES {
+        let spec = spec_for(id, component);
+        assert!(
+            spec.check_firmware_filename(filename).is_err(),
+            "{filename} should be rejected for {id} {component}"
+        );
+    }
+}
+
+#[test]
+fn volume_label_rules_and_version_extraction_cover_all_22_products() {
+    let catalog = DeviceCatalog::shared();
+    for entry in catalog.entries() {
+        for spec in entry.components {
+            match spec.transport {
+                UpdateTransport::MassStorageVolume => {
+                    let rule = spec.volume_rule.expect("MSC component has volume rule");
+                    let canonical = rule.expected_label();
+                    assert!(
+                        spec.check_volume_label(Some(canonical)).is_ok(),
+                        "{} {} should accept {canonical}",
+                        entry.id,
+                        spec.component
+                    );
+                    assert!(
+                        spec.check_volume_label(Some(&canonical.to_ascii_lowercase()))
+                            .is_ok()
+                    );
+                    assert!(spec.check_volume_label(None).is_ok());
+                    assert!(spec.check_volume_label(Some("UNRELATED")).is_err());
+                }
+                UpdateTransport::VendorScsiBot | UpdateTransport::VendorUsbControl => {
+                    assert!(spec.check_volume_label(None).is_err());
+                    assert!(spec.check_volume_label(Some("GuliKit")).is_err());
+                }
+            }
+        }
+    }
+
+    let spec_for = |id: &str, component: ComponentKind| {
+        catalog
+            .get(id)
+            .unwrap()
+            .components
+            .iter()
+            .find(|c| c.component == component)
+            .unwrap()
+    };
+
+    let pc05 = spec_for("pc05", ComponentKind::Other(Cow::Borrowed("receiver")));
+    assert!(pc05.check_volume_label(Some("GuliKit")).is_err());
+    assert!(pc05.check_volume_label(Some("GuliKitPC05")).is_ok());
+
+    let dg3 = spec_for(
+        "kk3-hyperlink-adapter",
+        ComponentKind::Other(Cow::Borrowed("adapter")),
+    );
+    assert!(dg3.check_volume_label(Some("GuliKit")).is_err());
+    assert!(dg3.check_volume_label(Some("Gulikit Dg3")).is_ok());
+
+    let ns68_main = spec_for("ns68", ComponentKind::Main);
+    let ns68_bt = spec_for("ns68", ComponentKind::Bluetooth);
+    let ns69_bt = spec_for("ns69", ComponentKind::Bluetooth);
+    assert!(ns68_bt.check_volume_label(Some("GuliKit BT")).is_ok());
+    assert!(ns69_bt.check_volume_label(Some("GuliKit BT")).is_ok());
+    assert!(ns68_main.check_volume_label(Some("GuliKit BT")).is_err());
+
+    let es = spec_for("es", ComponentKind::Main);
+    let ns39_main = spec_for("ns39", ComponentKind::Main);
+    assert!(es.check_volume_label(Some("GuliKit 4.8")).is_ok());
+    assert!(ns39_main.check_volume_label(Some("GuliKit 4.8")).is_err());
+    assert_eq!(
+        es.extract_volume_label_version("GuliKit 4.8"),
+        Some("4.8".into())
+    );
+    assert_eq!(
+        es.extract_volume_label_version("GuliKit V3.7"),
+        Some("3.7".into())
+    );
+    assert_eq!(
+        es.extract_volume_label_version("  gulikit 3.8  "),
+        Some("3.8".into())
+    );
+    assert_eq!(es.extract_volume_label_version("GuliKit"), None);
+    assert_eq!(es.extract_volume_label_version("GuliKitPC05"), None);
+    assert_eq!(es.extract_volume_label_version("GuliKit BT"), None);
+    assert_eq!(ns39_main.extract_volume_label_version("GuliKit 4.8"), None);
+
+    // Round-trip serde for VolumeMatchRule.
+    for rule in [
+        VolumeMatchRule::Exact("GuliKit"),
+        VolumeMatchRule::Exact("GuliKit BT"),
+        VolumeMatchRule::Exact("GuliKitPC05"),
+        VolumeMatchRule::Exact("Gulikit Dg3"),
+        VolumeMatchRule::Prefix("GuliKit"),
+    ] {
+        let json = serde_json::to_string(&rule).unwrap();
+        let decoded: VolumeMatchRule = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, rule);
+    }
+}
+
+#[test]
+fn prerequisite_main_version_checks_kk2_bluetooth_numerically() {
+    let catalog = DeviceCatalog::shared();
+    for id in ["kingkong-2", "kingkong-2-pro", "zen-pro"] {
+        let bt = catalog
+            .get(id)
+            .unwrap()
+            .components
+            .iter()
+            .find(|c| c.component == ComponentKind::Bluetooth)
+            .unwrap();
+        assert_eq!(bt.prerequisite_main_version, Some("3.6"));
+        assert!(bt.check_prerequisite_main_version(None).is_ok());
+        assert!(bt.check_prerequisite_main_version(Some("unknown")).is_ok());
+        assert!(bt.check_prerequisite_main_version(Some("3.6")).is_ok());
+        assert!(bt.check_prerequisite_main_version(Some("3.10")).is_ok());
+        assert!(bt.check_prerequisite_main_version(Some("5.1")).is_ok());
+        assert!(bt.check_prerequisite_main_version(Some("V4.0")).is_ok());
+        assert!(bt.check_prerequisite_main_version(Some("3.5")).is_err());
+        assert!(bt.check_prerequisite_main_version(Some("V3.5")).is_err());
+        assert!(bt.check_prerequisite_main_version(Some("2.10")).is_err());
+        assert!(bt.check_prerequisite_main_version(Some("bad")).is_err());
+    }
+
+    let ns39_bt = catalog
+        .get("ns39")
+        .unwrap()
+        .components
+        .iter()
+        .find(|c| c.component == ComponentKind::Bluetooth)
+        .unwrap();
+    assert_eq!(ns39_bt.prerequisite_main_version, None);
+    assert!(ns39_bt.check_prerequisite_main_version(Some("1.0")).is_ok());
 }

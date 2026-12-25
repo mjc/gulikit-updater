@@ -5,7 +5,7 @@
 //! documented controllers, adapters, and docks are identified for guidance only.
 
 use crate::profile::{ComponentKind, IdentityMatch, UsbId};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{borrow::Cow, fmt};
 
 /// Shared runtime USB IDs observed across multiple `GuliKit` controller families.
@@ -76,6 +76,140 @@ impl fmt::Display for ConnectionMode {
     }
 }
 
+/// Transport used to deliver a firmware image to a product component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateTransport {
+    /// Virtual FAT mass-storage drive root `.bin` copy.
+    MassStorageVolume,
+    /// Vendor SCSI BOT commands F0/F1/F2 (`8087:1024`).
+    VendorScsiBot,
+    /// Vendor USB EP0 control transfers (`NS35` Switch 2 Dock, never a mass-storage copy).
+    VendorUsbControl,
+}
+
+/// Rule matching a mounted FAT update-mode volume label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeMatchRule {
+    /// ASCII case-insensitive exact trimmed match (e.g. `"GuliKit"`, `"GuliKit BT"`).
+    Exact(&'static str),
+    /// ASCII case-insensitive match when trimmed label equals prefix or starts with `<prefix> `.
+    Prefix(&'static str),
+}
+
+impl VolumeMatchRule {
+    /// Return `true` when `label` satisfies this volume-label rule.
+    #[must_use]
+    pub fn matches(self, label: &str) -> bool {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Exact(expected) => trimmed.eq_ignore_ascii_case(expected),
+            Self::Prefix(prefix) => {
+                if trimmed.eq_ignore_ascii_case(prefix) {
+                    return true;
+                }
+                trimmed.len() > prefix.len()
+                    && trimmed.is_char_boundary(prefix.len())
+                    && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+                    && trimmed.as_bytes()[prefix.len()] == b' '
+            }
+        }
+    }
+
+    /// Return the expected base volume label for user-facing diagnostics.
+    #[must_use]
+    pub const fn expected_label(self) -> &'static str {
+        match self {
+            Self::Exact(expected) | Self::Prefix(expected) => expected,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for VolumeMatchRule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Repr {
+            Exact(String),
+            Prefix(String),
+        }
+
+        match Repr::deserialize(deserializer)? {
+            Repr::Exact(label) => {
+                const KNOWN_EXACT: &[&str] =
+                    &["GuliKit", "GuliKit BT", "GuliKitPC05", "Gulikit Dg3"];
+                KNOWN_EXACT
+                    .iter()
+                    .copied()
+                    .find(|known| known.eq_ignore_ascii_case(&label))
+                    .map(Self::Exact)
+                    .ok_or_else(|| {
+                        de::Error::custom(format!("unknown exact volume match rule '{label}'"))
+                    })
+            }
+            Repr::Prefix(prefix) => {
+                if prefix.eq_ignore_ascii_case("GuliKit") {
+                    Ok(Self::Prefix("GuliKit"))
+                } else {
+                    Err(de::Error::custom(format!(
+                        "unknown prefix volume match rule '{prefix}'"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+/// How installed firmware version is read back for a component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionReadbackSource {
+    /// Strict `GULI.TXT` required (`ns39` Main); missing or corrupt is an error.
+    RequiredGuliTxt,
+    /// Reads `GULI.TXT` if present, otherwise extracts version suffix from volume label, else `"unknown"`.
+    GuliTxtOrVolumeLabel,
+    /// Reads `GULI.TXT` if present; fails if corrupt; `"unknown"` if missing.
+    OptionalDriveFile,
+    /// No documented version file; still reads `GULI.TXT` if present, `"unknown"` if missing.
+    NoneOnVolume,
+    /// Vendor SCSI BOT `F1` version readback.
+    VendorScsiF1,
+    /// No version readback supported (`ns35` Switch 2 Dock).
+    Unavailable,
+}
+
+/// Expected device behavior after a firmware image finishes transferring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostFlashBehavior {
+    /// Security-zone controllers requiring a normal boot before checking the updated version.
+    NormalBootBeforeVerify,
+    /// Auto power-off or reboot with no normal-boot-before-verify note.
+    AutoDisconnectOnly,
+    /// SCSI BOT Bluetooth update: power cycle and re-enter update mode to verify.
+    PowerCycleAndReenter,
+    /// Vendor USB control transfer updater (`ns35` Dock).
+    VendorControlOnly,
+}
+
+/// Normalized token-boundary rules that a firmware basename must satisfy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct FilenameRule {
+    /// Normalized token phrases; at least one must match the firmware basename.
+    pub required_any: &'static [&'static str],
+    /// When non-empty, at least one normalized component token phrase must also match.
+    pub required_component_any: &'static [&'static str],
+    /// Normalized token phrases; none may match the firmware basename.
+    pub forbidden_any: &'static [&'static str],
+}
+
 /// Firmware component and vendor update-mode entry instructions for a catalog product.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ComponentSpec {
@@ -83,6 +217,205 @@ pub struct ComponentSpec {
     pub entry_instructions: &'static str,
     pub expected_volume_label: Option<&'static str>,
     pub update_notes: &'static str,
+    pub transport: UpdateTransport,
+    pub volume_rule: Option<VolumeMatchRule>,
+    pub version_readback: VersionReadbackSource,
+    pub post_flash: PostFlashBehavior,
+    pub filename_rule: FilenameRule,
+    pub prerequisite_main_version: Option<&'static str>,
+    pub post_update_calibration: Option<&'static str>,
+}
+
+impl ComponentSpec {
+    /// Return `true` when a missing `GULI.TXT` version file is permitted for this component.
+    #[must_use]
+    pub const fn allows_missing_version_file(&self) -> bool {
+        matches!(
+            self.version_readback,
+            VersionReadbackSource::GuliTxtOrVolumeLabel
+                | VersionReadbackSource::OptionalDriveFile
+                | VersionReadbackSource::NoneOnVolume
+        )
+    }
+
+    /// Validate that this component uses mass-storage transport and that an observed label matches.
+    ///
+    /// # Errors
+    /// Returns an actionable error when the component does not use mass-storage transport,
+    /// declares no volume-label rule, or observes a label that does not match [`Self::volume_rule`].
+    pub fn check_volume_label(&self, volume_label: Option<&str>) -> Result<(), String> {
+        match self.transport {
+            UpdateTransport::MassStorageVolume => {}
+            UpdateTransport::VendorScsiBot => {
+                return Err(format!(
+                    "{} update uses Vendor SCSI BOT (8087:1024), not a mass-storage update volume",
+                    self.component
+                ));
+            }
+            UpdateTransport::VendorUsbControl => {
+                return Err(format!(
+                    "{} update uses vendor USB EP0 control transfers, not a mass-storage update volume",
+                    self.component
+                ));
+            }
+        }
+        let rule = self.volume_rule.ok_or_else(|| {
+            format!(
+                "{} component has no mass-storage volume-label rule configured",
+                self.component
+            )
+        })?;
+        let Some(label) = volume_label else {
+            return Ok(());
+        };
+        if rule.matches(label) {
+            return Ok(());
+        }
+        let expected = self
+            .expected_volume_label
+            .unwrap_or_else(|| rule.expected_label());
+        Err(format!(
+            "mounted volume label '{label}' does not match expected '{expected}' for {} update",
+            self.component
+        ))
+    }
+
+    /// Extract a version suffix from a matching prefixed volume label (e.g. `"GuliKit 4.8"` -> `Some("4.8")`).
+    #[must_use]
+    pub fn extract_volume_label_version(&self, volume_label: &str) -> Option<String> {
+        if self.version_readback != VersionReadbackSource::GuliTxtOrVolumeLabel {
+            return None;
+        }
+        let Some(VolumeMatchRule::Prefix(prefix)) = self.volume_rule else {
+            return None;
+        };
+        let trimmed = volume_label.trim();
+        if trimmed.len() <= prefix.len()
+            || !trimmed.is_char_boundary(prefix.len())
+            || !trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+            || trimmed.as_bytes()[prefix.len()] != b' '
+        {
+            return None;
+        }
+        let suffix = trimmed[prefix.len() + 1..].trim();
+        let candidate = suffix
+            .strip_prefix('v')
+            .or_else(|| suffix.strip_prefix('V'))
+            .unwrap_or(suffix);
+        if candidate.is_empty()
+            || !candidate.bytes().next()?.is_ascii_digit()
+            || candidate.ends_with('.')
+            || candidate.contains("..")
+            || !candidate
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+        {
+            return None;
+        }
+        Some(candidate.to_owned())
+    }
+
+    /// Validate a firmware filename (using only its basename) against [`Self::filename_rule`].
+    ///
+    /// # Errors
+    /// Returns a user-facing error if the basename contains a forbidden token or lacks a required token.
+    pub fn check_firmware_filename(&self, filename: &str) -> Result<(), String> {
+        let base = filename
+            .rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(filename);
+        let normalized = normalize_text(base);
+        if let Some(forbidden) = self
+            .filename_rule
+            .forbidden_any
+            .iter()
+            .copied()
+            .find(|phrase| has_phrase(&normalized, phrase))
+        {
+            return Err(format!(
+                "firmware file '{base}' does not match this component (contains '{forbidden}')"
+            ));
+        }
+        if !self.filename_rule.required_any.is_empty()
+            && !self
+                .filename_rule
+                .required_any
+                .iter()
+                .any(|phrase| has_phrase(&normalized, phrase))
+        {
+            let expected = self.filename_rule.required_any.join(", ");
+            return Err(format!(
+                "firmware file '{base}' does not match expected model tokens ({expected})"
+            ));
+        }
+        if !self.filename_rule.required_component_any.is_empty()
+            && !self
+                .filename_rule
+                .required_component_any
+                .iter()
+                .any(|phrase| has_phrase(&normalized, phrase))
+        {
+            let expected = self.filename_rule.required_component_any.join(", ");
+            return Err(format!(
+                "firmware file '{base}' does not match expected {} tokens ({expected})",
+                self.component
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse an update when a documented prerequisite Main version is known and strictly too old.
+    ///
+    /// # Errors
+    /// Returns a user-facing error if `installed_main` cannot be parsed as numeric `major.minor`
+    /// or is strictly below [`Self::prerequisite_main_version`].
+    pub fn check_prerequisite_main_version(
+        &self,
+        installed_main: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(required) = self.prerequisite_main_version else {
+            return Ok(());
+        };
+        let Some(installed) = installed_main
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unknown"))
+        else {
+            return Ok(());
+        };
+        let required_parsed = parse_major_minor(required).ok_or_else(|| {
+            format!("invalid prerequisite Main version specification '{required}'")
+        })?;
+        let installed_parsed = parse_major_minor(installed).ok_or_else(|| {
+            format!(
+                "cannot verify prerequisite Main V{required} from version '{installed}' before updating {}",
+                self.component
+            )
+        })?;
+        if installed_parsed < required_parsed {
+            return Err(format!(
+                "Main firmware V{required} or higher is required before updating {} (installed Main version is V{installed})",
+                self.component
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn parse_major_minor(text: &str) -> Option<(u32, u32)> {
+    let trimmed = text.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let (major, minor) = stripped.split_once('.')?;
+    if major.is_empty()
+        || minor.is_empty()
+        || !major.bytes().all(|b| b.is_ascii_digit())
+        || !minor.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
 /// Known USB evidence pattern for a catalog product, with shared-ID honesty.
@@ -1457,6 +1790,10 @@ const MAIN_VOLUME_CANDIDATE_IDS: [&str; 20] = [
     "kk3-hyperlink-adapter",
 ];
 
+const CALIBRATION_ES: &str = "Hold L + R + D-pad Left + B for 6 seconds";
+const CALIBRATION_NEW_A: &str = "Hold L + R + D-pad Left + A for 6 seconds";
+const CALIBRATION_KK2_VIBRATE: &str = "Hold L + R + D-pad Left + A until it vibrates";
+
 static CATALOG: [CatalogEntry; 22] = [
     CatalogEntry {
         id: "ns39",
@@ -1471,12 +1808,37 @@ static CATALOG: [CatalogEntry; 22] = [
                 entry_instructions: "Power off, connect USB, then hold APG (overlapping squares) and press A.",
                 expected_volume_label: Some("GuliKit"),
                 update_notes: "Copy only NS39_KK3_MAX_V5.9.bin to the GuliKit drive root.",
+                transport: UpdateTransport::MassStorageVolume,
+                volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+                version_readback: VersionReadbackSource::RequiredGuliTxt,
+                post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+                filename_rule: FilenameRule {
+                    required_any: &["ns39", "kk3 max", "kk3max"],
+                    required_component_any: &[],
+                    forbidden_any: &["ns38", "ns37", "bt", "bluetooth", "pc05", "dg3", "ns35"],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: Some(CALIBRATION_NEW_A),
             },
             ComponentSpec {
                 component: ComponentKind::Bluetooth,
                 entry_instructions: "Power off, connect USB, hold Set (gear) first and press A.",
                 expected_volume_label: None,
                 update_notes: "Separate Bluetooth update mode using Vendor SCSI BOT (8087:1024).",
+                transport: UpdateTransport::VendorScsiBot,
+                volume_rule: None,
+                version_readback: VersionReadbackSource::VendorScsiF1,
+                post_flash: PostFlashBehavior::PowerCycleAndReenter,
+                filename_rule: FilenameRule {
+                    required_any: &["ns39", "kk3 max", "kk3max"],
+                    required_component_any: &["bt", "bluetooth"],
+                    forbidden_any: &[
+                        "ns37", "ns08", "ns09", "ns09t", "ns68", "ns69", "pc05", "dg3", "ns35",
+                        "ns36",
+                    ],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: None,
             },
         ],
         usb_evidence: &CONTROLLER_MAIN_BT_AND_RUNTIME_EVIDENCE,
@@ -1495,12 +1857,37 @@ static CATALOG: [CatalogEntry; 22] = [
                 entry_instructions: "Power off, connect USB, then hold APG (overlapping squares) and press A.",
                 expected_volume_label: Some("GuliKit"),
                 update_notes: "Shares archive with NS39 but requires NS38_KK3_PRO_V5.8.bin.",
+                transport: UpdateTransport::MassStorageVolume,
+                volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+                version_readback: VersionReadbackSource::OptionalDriveFile,
+                post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+                filename_rule: FilenameRule {
+                    required_any: &["ns38", "kk3 pro", "kk3pro"],
+                    required_component_any: &[],
+                    forbidden_any: &["ns39", "ns37", "bt", "bluetooth", "pc05", "dg3", "ns35"],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: Some(CALIBRATION_NEW_A),
             },
             ComponentSpec {
                 component: ComponentKind::Bluetooth,
                 entry_instructions: "Power off, connect USB, hold Set (gear) first and press A.",
                 expected_volume_label: None,
                 update_notes: "Vendor distributes Bluetooth 5.07 as a Windows updater.",
+                transport: UpdateTransport::VendorScsiBot,
+                volume_rule: None,
+                version_readback: VersionReadbackSource::VendorScsiF1,
+                post_flash: PostFlashBehavior::PowerCycleAndReenter,
+                filename_rule: FilenameRule {
+                    required_any: &["ns38", "kk3 pro", "kk3pro"],
+                    required_component_any: &["bt", "bluetooth"],
+                    forbidden_any: &[
+                        "ns37", "ns08", "ns09", "ns09t", "ns68", "ns69", "pc05", "dg3", "ns35",
+                        "ns36",
+                    ],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: None,
             },
         ],
         usb_evidence: &CONTROLLER_MAIN_BT_AND_RUNTIME_EVIDENCE,
@@ -1518,6 +1905,20 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Turn off, then hold Set (gear) while connecting the USB-C-to-A cable.",
             expected_volume_label: None,
             update_notes: "Vendor publishes Bluetooth 3.23 (GuliKit_KK3_NS37_BT_V3.23.exe); no separate Main firmware release.",
+            transport: UpdateTransport::VendorScsiBot,
+            volume_rule: None,
+            version_readback: VersionReadbackSource::VendorScsiF1,
+            post_flash: PostFlashBehavior::PowerCycleAndReenter,
+            filename_rule: FilenameRule {
+                required_any: &["ns37"],
+                required_component_any: &["bt", "bluetooth"],
+                forbidden_any: &[
+                    "ns39", "ns38", "ns08", "ns09", "ns09t", "ns59", "ns68", "ns69", "pc05", "dg3",
+                    "ns35", "ns36",
+                ],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: None,
         }],
         usb_evidence: &CONTROLLER_BT_AND_RUNTIME_EVIDENCE,
         notes: Some("Enters Bluetooth update mode by holding Set while plugging USB."),
@@ -1535,12 +1936,37 @@ static CATALOG: [CatalogEntry; 22] = [
                 entry_instructions: "Power off, connect USB, then hold APG (overlapping squares) and press A.",
                 expected_volume_label: Some("GuliKit"),
                 update_notes: "Copy NS09T_KK2T_V5.8.bin to the GuliKit drive root.",
+                transport: UpdateTransport::MassStorageVolume,
+                volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+                version_readback: VersionReadbackSource::OptionalDriveFile,
+                post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+                filename_rule: FilenameRule {
+                    required_any: &["ns09t", "kk2t"],
+                    required_component_any: &[],
+                    forbidden_any: &["bt", "bluetooth", "ns39", "ns38"],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: Some(CALIBRATION_NEW_A),
             },
             ComponentSpec {
                 component: ComponentKind::Bluetooth,
                 entry_instructions: "Power off, connect USB, and press Set (gear) + A together.",
                 expected_volume_label: None,
                 update_notes: "Vendor distributes Bluetooth 6.06 via KK2T_NS09T_BT_V6.06.exe.",
+                transport: UpdateTransport::VendorScsiBot,
+                volume_rule: None,
+                version_readback: VersionReadbackSource::VendorScsiF1,
+                post_flash: PostFlashBehavior::PowerCycleAndReenter,
+                filename_rule: FilenameRule {
+                    required_any: &["ns09t", "kk2t"],
+                    required_component_any: &["bt", "bluetooth"],
+                    forbidden_any: &[
+                        "ns39", "ns38", "ns37", "ns08", "ns09", "ns59", "ns68", "ns69", "pc05",
+                        "dg3", "ns35", "ns36",
+                    ],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: None,
             },
         ],
         usb_evidence: &CONTROLLER_MAIN_BT_AND_RUNTIME_EVIDENCE,
@@ -1559,12 +1985,37 @@ static CATALOG: [CatalogEntry; 22] = [
                 entry_instructions: "Power off, connect USB, then hold APG (overlapping squares) and press A.",
                 expected_volume_label: Some("GuliKit"),
                 update_notes: "Copy only NS08_V5.1.bin to the GuliKit drive root.",
+                transport: UpdateTransport::MassStorageVolume,
+                volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+                version_readback: VersionReadbackSource::OptionalDriveFile,
+                post_flash: PostFlashBehavior::AutoDisconnectOnly,
+                filename_rule: FilenameRule {
+                    required_any: &["ns08"],
+                    required_component_any: &[],
+                    forbidden_any: &["ns09", "ns09t", "bt", "bluetooth"],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: Some(CALIBRATION_KK2_VIBRATE),
             },
             ComponentSpec {
                 component: ComponentKind::Bluetooth,
                 entry_instructions: "Power off, connect USB, and press Set (gear) + A together.",
                 expected_volume_label: None,
                 update_notes: "Requires Main V3.6 or higher before applying Bluetooth 1.19.",
+                transport: UpdateTransport::VendorScsiBot,
+                volume_rule: None,
+                version_readback: VersionReadbackSource::VendorScsiF1,
+                post_flash: PostFlashBehavior::PowerCycleAndReenter,
+                filename_rule: FilenameRule {
+                    required_any: &["ns08", "kingkong2", "kingkong 2"],
+                    required_component_any: &["bt", "bluetooth", "kingkong2", "kingkong 2"],
+                    forbidden_any: &[
+                        "ns09t", "ns39", "ns38", "ns37", "ns59", "ns68", "ns69", "pc05", "dg3",
+                        "ns35", "ns36",
+                    ],
+                },
+                prerequisite_main_version: Some("3.6"),
+                post_update_calibration: None,
             },
         ],
         usb_evidence: &CONTROLLER_MAIN_BT_AND_RUNTIME_EVIDENCE,
@@ -1585,12 +2036,37 @@ static CATALOG: [CatalogEntry; 22] = [
                 entry_instructions: "Power off, connect USB, then hold APG (overlapping squares) and press A.",
                 expected_volume_label: Some("GuliKit"),
                 update_notes: "Copy only NS09_V5.1.bin to the GuliKit drive root.",
+                transport: UpdateTransport::MassStorageVolume,
+                volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+                version_readback: VersionReadbackSource::OptionalDriveFile,
+                post_flash: PostFlashBehavior::AutoDisconnectOnly,
+                filename_rule: FilenameRule {
+                    required_any: &["ns09"],
+                    required_component_any: &[],
+                    forbidden_any: &["ns08", "ns09t", "bt", "bluetooth"],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: Some(CALIBRATION_KK2_VIBRATE),
             },
             ComponentSpec {
                 component: ComponentKind::Bluetooth,
                 entry_instructions: "Power off, connect USB, and press Set (gear) + A together.",
                 expected_volume_label: None,
                 update_notes: "Requires Main V3.6 or higher before applying Bluetooth 1.19.",
+                transport: UpdateTransport::VendorScsiBot,
+                volume_rule: None,
+                version_readback: VersionReadbackSource::VendorScsiF1,
+                post_flash: PostFlashBehavior::PowerCycleAndReenter,
+                filename_rule: FilenameRule {
+                    required_any: &["ns09", "kingkong2", "kingkong 2"],
+                    required_component_any: &["bt", "bluetooth", "kingkong2", "kingkong 2"],
+                    forbidden_any: &[
+                        "ns09t", "ns39", "ns38", "ns37", "ns59", "ns68", "ns69", "pc05", "dg3",
+                        "ns35", "ns36",
+                    ],
+                },
+                prerequisite_main_version: Some("3.6"),
+                post_update_calibration: None,
             },
         ],
         usb_evidence: &CONTROLLER_MAIN_BT_AND_RUNTIME_EVIDENCE,
@@ -1609,12 +2085,37 @@ static CATALOG: [CatalogEntry; 22] = [
                 entry_instructions: "Power off, connect USB, then hold APG (overlapping squares) and press A.",
                 expected_volume_label: Some("GuliKit"),
                 update_notes: "Copy only NS09_V5.1.bin to the GuliKit drive root.",
+                transport: UpdateTransport::MassStorageVolume,
+                volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+                version_readback: VersionReadbackSource::OptionalDriveFile,
+                post_flash: PostFlashBehavior::AutoDisconnectOnly,
+                filename_rule: FilenameRule {
+                    required_any: &["ns09"],
+                    required_component_any: &[],
+                    forbidden_any: &["ns08", "ns09t", "bt", "bluetooth"],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: Some(CALIBRATION_KK2_VIBRATE),
             },
             ComponentSpec {
                 component: ComponentKind::Bluetooth,
                 entry_instructions: "Power off, connect USB, and press Set (gear) + A together.",
                 expected_volume_label: None,
                 update_notes: "Requires Main V3.6 or higher before applying Bluetooth 1.19.",
+                transport: UpdateTransport::VendorScsiBot,
+                volume_rule: None,
+                version_readback: VersionReadbackSource::VendorScsiF1,
+                post_flash: PostFlashBehavior::PowerCycleAndReenter,
+                filename_rule: FilenameRule {
+                    required_any: &["ns09", "kingkong2", "kingkong 2"],
+                    required_component_any: &["bt", "bluetooth", "kingkong2", "kingkong 2"],
+                    forbidden_any: &[
+                        "ns09t", "ns39", "ns38", "ns37", "ns59", "ns68", "ns69", "pc05", "dg3",
+                        "ns35", "ns36",
+                    ],
+                },
+                prerequisite_main_version: Some("3.6"),
+                post_update_calibration: None,
             },
         ],
         usb_evidence: &CONTROLLER_MAIN_BT_AND_RUNTIME_EVIDENCE,
@@ -1632,6 +2133,17 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Power off, connect USB, then hold APG (overlapping squares) and press A.",
             expected_volume_label: Some("GuliKit"),
             update_notes: "Copy only NS08_V5.1.bin on eligible later hardware; excluded from KingKong 2 Bluetooth updates.",
+            transport: UpdateTransport::MassStorageVolume,
+            volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+            version_readback: VersionReadbackSource::OptionalDriveFile,
+            post_flash: PostFlashBehavior::AutoDisconnectOnly,
+            filename_rule: FilenameRule {
+                required_any: &["ns08"],
+                required_component_any: &[],
+                forbidden_any: &["ns09", "ns09t", "bt", "bluetooth"],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: Some(CALIBRATION_KK2_VIBRATE),
         }],
         usb_evidence: &CONTROLLER_MAIN_AND_RUNTIME_EVIDENCE,
         notes: Some(
@@ -1650,6 +2162,17 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Power off, connect USB, then hold APG (overlapping squares) and press A.",
             expected_volume_label: Some("GuliKit"),
             update_notes: "Copy only NS09_V5.1.bin on eligible later hardware; excluded from KingKong 2 Bluetooth updates.",
+            transport: UpdateTransport::MassStorageVolume,
+            volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+            version_readback: VersionReadbackSource::OptionalDriveFile,
+            post_flash: PostFlashBehavior::AutoDisconnectOnly,
+            filename_rule: FilenameRule {
+                required_any: &["ns09"],
+                required_component_any: &[],
+                forbidden_any: &["ns08", "ns09t", "bt", "bluetooth"],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: Some(CALIBRATION_KK2_VIBRATE),
         }],
         usb_evidence: &CONTROLLER_MAIN_AND_RUNTIME_EVIDENCE,
         notes: Some("Early hardware without the rear hole is excluded from V5.1; shares NS09."),
@@ -1667,12 +2190,37 @@ static CATALOG: [CatalogEntry; 22] = [
                 entry_instructions: "Power off, connect USB, then hold APG (overlapping squares) and press Home.",
                 expected_volume_label: Some("GuliKit"),
                 update_notes: "Copy NS68_TT-PRO_V7.9.bin to the GuliKit drive root.",
+                transport: UpdateTransport::MassStorageVolume,
+                volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+                version_readback: VersionReadbackSource::OptionalDriveFile,
+                post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+                filename_rule: FilenameRule {
+                    required_any: &["ns68"],
+                    required_component_any: &[],
+                    forbidden_any: &["ns69", "bt", "bluetooth"],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: Some(CALIBRATION_NEW_A),
             },
             ComponentSpec {
                 component: ComponentKind::Bluetooth,
                 entry_instructions: "Power off, connect USB, then hold Settings (gear) and press Home.",
                 expected_volume_label: Some("GuliKit BT"),
                 update_notes: "Copy NS69_NS68_BT_V05.bin to the GuliKit BT drive root.",
+                transport: UpdateTransport::MassStorageVolume,
+                volume_rule: Some(VolumeMatchRule::Exact("GuliKit BT")),
+                version_readback: VersionReadbackSource::NoneOnVolume,
+                post_flash: PostFlashBehavior::AutoDisconnectOnly,
+                filename_rule: FilenameRule {
+                    required_any: &["ns68", "ns69", "tt"],
+                    required_component_any: &["bt", "bluetooth"],
+                    forbidden_any: &[
+                        "ns39", "ns38", "ns37", "ns08", "ns09", "ns09t", "ns59", "pc05", "dg3",
+                        "ns35", "ns36",
+                    ],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: None,
             },
         ],
         usb_evidence: &CONTROLLER_MAIN_AND_RUNTIME_EVIDENCE,
@@ -1691,12 +2239,37 @@ static CATALOG: [CatalogEntry; 22] = [
                 entry_instructions: "Power off, connect USB, then hold APG (overlapping squares) and press Home.",
                 expected_volume_label: Some("GuliKit"),
                 update_notes: "Copy NS69_TT-MAX_V7.9.bin to the GuliKit drive root.",
+                transport: UpdateTransport::MassStorageVolume,
+                volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+                version_readback: VersionReadbackSource::OptionalDriveFile,
+                post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+                filename_rule: FilenameRule {
+                    required_any: &["ns69"],
+                    required_component_any: &[],
+                    forbidden_any: &["ns68", "bt", "bluetooth"],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: Some(CALIBRATION_NEW_A),
             },
             ComponentSpec {
                 component: ComponentKind::Bluetooth,
                 entry_instructions: "Power off, connect USB, then hold Settings (gear) and press Home.",
                 expected_volume_label: Some("GuliKit BT"),
                 update_notes: "Copy NS69_NS68_BT_V05.bin to the GuliKit BT drive root.",
+                transport: UpdateTransport::MassStorageVolume,
+                volume_rule: Some(VolumeMatchRule::Exact("GuliKit BT")),
+                version_readback: VersionReadbackSource::NoneOnVolume,
+                post_flash: PostFlashBehavior::AutoDisconnectOnly,
+                filename_rule: FilenameRule {
+                    required_any: &["ns68", "ns69", "tt"],
+                    required_component_any: &["bt", "bluetooth"],
+                    forbidden_any: &[
+                        "ns39", "ns38", "ns37", "ns08", "ns09", "ns09t", "ns59", "pc05", "dg3",
+                        "ns35", "ns36",
+                    ],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: None,
             },
         ],
         usb_evidence: &CONTROLLER_MAIN_AND_RUNTIME_EVIDENCE,
@@ -1714,6 +2287,17 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Power off, connect USB, then hold Settings (gear) and press Home.",
             expected_volume_label: Some("GuliKit"),
             update_notes: "Copy only ES_V4.6.bin to the GuliKit drive root.",
+            transport: UpdateTransport::MassStorageVolume,
+            volume_rule: Some(VolumeMatchRule::Prefix("GuliKit")),
+            version_readback: VersionReadbackSource::GuliTxtOrVolumeLabel,
+            post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+            filename_rule: FilenameRule {
+                required_any: &["es"],
+                required_component_any: &[],
+                forbidden_any: &["es pro", "es max", "ns39", "ns38", "ns35", "pc05"],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: Some(CALIBRATION_ES),
         }],
         usb_evidence: &CONTROLLER_MAIN_AND_RUNTIME_EVIDENCE,
         notes: Some("Hall-effect joystick model; shares shell appearance with ES Pro."),
@@ -1730,6 +2314,17 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Power off, connect USB, then hold Settings (gear) and press Home.",
             expected_volume_label: Some("GuliKit"),
             update_notes: "Copy only ES_PRO_V4.6.bin to the GuliKit drive root.",
+            transport: UpdateTransport::MassStorageVolume,
+            volume_rule: Some(VolumeMatchRule::Prefix("GuliKit")),
+            version_readback: VersionReadbackSource::GuliTxtOrVolumeLabel,
+            post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+            filename_rule: FilenameRule {
+                required_any: &["es pro"],
+                required_component_any: &[],
+                forbidden_any: &["es max", "ns39", "ns38", "ns35", "pc05"],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: Some(CALIBRATION_ES),
         }],
         usb_evidence: &CONTROLLER_MAIN_AND_RUNTIME_EVIDENCE,
         notes: Some("TMR joystick model; shares shell appearance with ES."),
@@ -1746,6 +2341,17 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Power off, connect USB, then hold Settings (gear) and press Home.",
             expected_volume_label: Some("GuliKit"),
             update_notes: "Copy only ES_MAX_V4.6.bin to the GuliKit drive root.",
+            transport: UpdateTransport::MassStorageVolume,
+            volume_rule: Some(VolumeMatchRule::Prefix("GuliKit")),
+            version_readback: VersionReadbackSource::GuliTxtOrVolumeLabel,
+            post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+            filename_rule: FilenameRule {
+                required_any: &["es max"],
+                required_component_any: &[],
+                forbidden_any: &["es pro", "ns39", "ns38", "ns35", "pc05"],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: Some(CALIBRATION_ES),
         }],
         usb_evidence: &CONTROLLER_MAIN_AND_RUNTIME_EVIDENCE,
         notes: Some("Includes a separate Hyperlink 2 (PC05) receiver that updates independently."),
@@ -1762,6 +2368,17 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Power off, connect USB, then hold APG and press A.",
             expected_volume_label: Some("GuliKit"),
             update_notes: "Copy only the NS18 V1.3 binary from GuliKit_NS18_NS19_V1.3.zip.",
+            transport: UpdateTransport::MassStorageVolume,
+            volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+            version_readback: VersionReadbackSource::OptionalDriveFile,
+            post_flash: PostFlashBehavior::AutoDisconnectOnly,
+            filename_rule: FilenameRule {
+                required_any: &["ns18"],
+                required_component_any: &[],
+                forbidden_any: &["ns19", "ns58", "ns59"],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: Some(CALIBRATION_KK2_VIBRATE),
         }],
         usb_evidence: &CONTROLLER_MAIN_AND_RUNTIME_EVIDENCE,
         notes: None,
@@ -1778,6 +2395,17 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Power off, connect USB, then hold APG and press A.",
             expected_volume_label: Some("GuliKit"),
             update_notes: "Copy only the NS19 V1.3 binary from GuliKit_NS18_NS19_V1.3.zip.",
+            transport: UpdateTransport::MassStorageVolume,
+            volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+            version_readback: VersionReadbackSource::OptionalDriveFile,
+            post_flash: PostFlashBehavior::AutoDisconnectOnly,
+            filename_rule: FilenameRule {
+                required_any: &["ns19"],
+                required_component_any: &[],
+                forbidden_any: &["ns18", "ns58", "ns59"],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: Some(CALIBRATION_KK2_VIBRATE),
         }],
         usb_evidence: &CONTROLLER_MAIN_AND_RUNTIME_EVIDENCE,
         notes: None,
@@ -1794,6 +2422,17 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Power off, connect USB, then hold Settings (gear) and press Home.",
             expected_volume_label: Some("GuliKit"),
             update_notes: "Copy only NS58_Elves2_V3.7.bin to the GuliKit drive root.",
+            transport: UpdateTransport::MassStorageVolume,
+            volume_rule: Some(VolumeMatchRule::Prefix("GuliKit")),
+            version_readback: VersionReadbackSource::GuliTxtOrVolumeLabel,
+            post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+            filename_rule: FilenameRule {
+                required_any: &["ns58", "elves 2", "elves2"],
+                required_component_any: &[],
+                forbidden_any: &["ns59", "elves 2 pro", "elves2 pro", "bt", "bluetooth"],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: Some(CALIBRATION_NEW_A),
         }],
         usb_evidence: &CONTROLLER_MAIN_AND_RUNTIME_EVIDENCE,
         notes: Some("Uses Settings + Home for Main update mode, unlike Elves 2 Pro (NS59)."),
@@ -1811,12 +2450,37 @@ static CATALOG: [CatalogEntry; 22] = [
                 entry_instructions: "Power off, connect USB, then hold APG (overlapping squares) and press A.",
                 expected_volume_label: Some("GuliKit"),
                 update_notes: "Copy only the NS59 V5.8 binary to the GuliKit drive root.",
+                transport: UpdateTransport::MassStorageVolume,
+                volume_rule: Some(VolumeMatchRule::Exact("GuliKit")),
+                version_readback: VersionReadbackSource::OptionalDriveFile,
+                post_flash: PostFlashBehavior::NormalBootBeforeVerify,
+                filename_rule: FilenameRule {
+                    required_any: &["ns59", "elves 2 pro", "elves2 pro"],
+                    required_component_any: &[],
+                    forbidden_any: &["ns58", "bt", "bluetooth"],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: Some(CALIBRATION_NEW_A),
             },
             ComponentSpec {
                 component: ComponentKind::Bluetooth,
                 entry_instructions: "Power off, connect USB, then hold Settings (gear) and press A.",
                 expected_volume_label: None,
                 update_notes: "Shares the Windows Bluetooth 5.07 updater with NS38 and NS39.",
+                transport: UpdateTransport::VendorScsiBot,
+                volume_rule: None,
+                version_readback: VersionReadbackSource::VendorScsiF1,
+                post_flash: PostFlashBehavior::PowerCycleAndReenter,
+                filename_rule: FilenameRule {
+                    required_any: &["ns59", "elves 2 pro", "elves2 pro"],
+                    required_component_any: &["bt", "bluetooth"],
+                    forbidden_any: &[
+                        "ns37", "ns08", "ns09", "ns09t", "ns68", "ns69", "pc05", "dg3", "ns35",
+                        "ns36",
+                    ],
+                },
+                prerequisite_main_version: None,
+                post_update_calibration: None,
             },
         ],
         usb_evidence: &CONTROLLER_MAIN_BT_AND_RUNTIME_EVIDENCE,
@@ -1834,6 +2498,17 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Hold the adapter side button while plugging it into a computer USB port.",
             expected_volume_label: Some("GuliKit *"),
             update_notes: "Copy NS36_V3.4.bin to the removable drive root.",
+            transport: UpdateTransport::MassStorageVolume,
+            volume_rule: Some(VolumeMatchRule::Prefix("GuliKit")),
+            version_readback: VersionReadbackSource::GuliTxtOrVolumeLabel,
+            post_flash: PostFlashBehavior::AutoDisconnectOnly,
+            filename_rule: FilenameRule {
+                required_any: &["ns36", "goku 2", "goku2"],
+                required_component_any: &[],
+                forbidden_any: &["ns35", "ns38", "ns39", "pc05"],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: None,
         }],
         usb_evidence: &[],
         notes: Some("Vendor docs specify a 'GuliKit *' drive without a published USB VID:PID."),
@@ -1850,6 +2525,17 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Hold the receiver side button while inserting it into a computer USB port.",
             expected_volume_label: Some("GuliKitPC05"),
             update_notes: "Copy PC05_V2.0.bin to the GuliKitPC05 drive root.",
+            transport: UpdateTransport::MassStorageVolume,
+            volume_rule: Some(VolumeMatchRule::Exact("GuliKitPC05")),
+            version_readback: VersionReadbackSource::NoneOnVolume,
+            post_flash: PostFlashBehavior::AutoDisconnectOnly,
+            filename_rule: FilenameRule {
+                required_any: &["pc05", "hyperlink 2", "hyperlink2"],
+                required_component_any: &[],
+                forbidden_any: &["dg3", "kk3", "ns35", "ns36", "ns38", "ns39"],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: None,
         }],
         usb_evidence: &[],
         notes: Some(
@@ -1868,6 +2554,17 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Hold the adapter side button while inserting it into a computer USB port.",
             expected_volume_label: Some("Gulikit Dg3"),
             update_notes: "Copy KK3_Hyperlink_Adapter_V1.1.bin to the Gulikit Dg3 drive root.",
+            transport: UpdateTransport::MassStorageVolume,
+            volume_rule: Some(VolumeMatchRule::Exact("Gulikit Dg3")),
+            version_readback: VersionReadbackSource::NoneOnVolume,
+            post_flash: PostFlashBehavior::AutoDisconnectOnly,
+            filename_rule: FilenameRule {
+                required_any: &["hyperlink adapter", "kk3 hyperlink", "dg3"],
+                required_component_any: &[],
+                forbidden_any: &["pc05", "hyperlink 2", "ns35", "ns36", "ns38", "ns39"],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: None,
         }],
         usb_evidence: &[],
         notes: Some("Original KK3 Max receiver; volume Gulikit Dg3 distinguishes it from PC05."),
@@ -1884,6 +2581,17 @@ static CATALOG: [CatalogEntry; 22] = [
             entry_instructions: "Connect a USB data cable from the computer to the rear AC ADAPTER USB-C port.",
             expected_volume_label: None,
             update_notes: "Uses the vendor dock updater (NS35_V00.00.7E.10.bin via EP0 control transfers), not a mass-storage copy.",
+            transport: UpdateTransport::VendorUsbControl,
+            volume_rule: None,
+            version_readback: VersionReadbackSource::Unavailable,
+            post_flash: PostFlashBehavior::VendorControlOnly,
+            filename_rule: FilenameRule {
+                required_any: &["ns35"],
+                required_component_any: &[],
+                forbidden_any: &["ns36", "ns37", "ns38", "ns39", "pc05"],
+            },
+            prerequisite_main_version: None,
+            post_update_calibration: None,
         }],
         usb_evidence: &[],
         notes: Some("Do not hold DOCK MODE or copy dock firmware to a controller update volume."),

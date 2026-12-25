@@ -384,6 +384,10 @@ impl VerifiedPackage {
                 actual: bytes.len(),
             });
         }
+        if let Some(spec) = catalog_component_spec(product_id, component) {
+            spec.check_firmware_filename(base_filename)
+                .map_err(PackageError::LocalPackage)?;
+        }
         let digest = hex::encode(Sha256::digest(bytes));
         let version = parse_version_from_filename(base_filename).unwrap_or_else(|| "local".into());
         Ok(Self {
@@ -411,6 +415,7 @@ impl VerifiedPackage {
         model_code: Option<&str>,
         component: Component,
     ) -> Result<Self, PackageError> {
+        let spec = catalog_component_spec(product_id, component);
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
         let mut bin_entries = Vec::new();
         let mut exe_entries = Vec::new();
@@ -437,6 +442,10 @@ impl VerifiedPackage {
                     && let Some((payload, bt_ver, version)) =
                         try_extract_local_bt_pe(&mut archive, exe_entries[0].0)?
                 {
+                    if let Some(spec) = spec {
+                        spec.check_firmware_filename(&exe_entries[0].1)
+                            .map_err(PackageError::LocalPackage)?;
+                    }
                     return Ok(Self {
                         info: PackageInfo {
                             model: Model::Kk3Max,
@@ -465,7 +474,7 @@ impl VerifiedPackage {
         }
 
         let (selected_index, selected_name) =
-            select_bin_member(&bin_entries, product_id, model_code)?;
+            select_bin_member(&bin_entries, product_id, model_code, spec)?;
         let payload = read_bounded_zip_entry(&mut archive, selected_index)?;
         let version = parse_version_from_filename(&selected_name)
             .or_else(|| parse_version_from_filename(base_filename))
@@ -925,19 +934,65 @@ fn try_extract_local_bt_pe(
     Ok(Some((payload.to_vec(), version, label)))
 }
 
+fn catalog_component_spec(
+    product_id: &str,
+    component: Component,
+) -> Option<&'static crate::identity::ComponentSpec> {
+    let entry = crate::identity::DeviceCatalog::shared().get(product_id)?;
+    entry.components.iter().find(|spec| {
+        let slot = match &spec.component {
+            crate::profile::ComponentKind::Bluetooth => Component::Bluetooth,
+            crate::profile::ComponentKind::Main | crate::profile::ComponentKind::Other(_) => {
+                Component::Main
+            }
+        };
+        slot == component
+    })
+}
+
 fn select_bin_member(
     candidates: &[(usize, String)],
     product_id: &str,
     model_code: Option<&str>,
+    spec: Option<&crate::identity::ComponentSpec>,
 ) -> Result<(usize, String), PackageError> {
-    if candidates.len() == 1 {
-        return Ok(candidates[0].clone());
-    }
     if candidates.is_empty() {
         return Err(PackageError::LocalPackage(
             "ZIP archive contains no .bin firmware file".into(),
         ));
     }
+    if let Some(spec) = spec {
+        let matching: Vec<(usize, String)> = candidates
+            .iter()
+            .filter(|(_, name)| spec.check_firmware_filename(name).is_ok())
+            .cloned()
+            .collect();
+        if matching.len() == 1 {
+            return Ok(matching[0].clone());
+        }
+        if matching.is_empty() {
+            if candidates.len() == 1 {
+                spec.check_firmware_filename(&candidates[0].1)
+                    .map_err(PackageError::LocalPackage)?;
+            }
+            let names = format_member_names(candidates);
+            return Err(PackageError::LocalPackage(format!(
+                "ZIP archive contains no .bin file matching {product_id} (found: {names})"
+            )));
+        }
+        return select_bin_member_by_token(&matching, product_id, model_code);
+    }
+    if candidates.len() == 1 {
+        return Ok(candidates[0].clone());
+    }
+    select_bin_member_by_token(candidates, product_id, model_code)
+}
+
+fn select_bin_member_by_token(
+    candidates: &[(usize, String)],
+    product_id: &str,
+    model_code: Option<&str>,
+) -> Result<(usize, String), PackageError> {
     if let Some(code) = model_code.map(str::trim).filter(|code| !code.is_empty()) {
         let matches = filter_by_token(candidates, code);
         if matches.len() == 1 {
@@ -1752,7 +1807,7 @@ mod tests {
 
         let no_ver = VerifiedPackage::inspect_untested_local(
             raw,
-            "custom_firmware.bin",
+            "NS35_custom_firmware.bin",
             "ns35",
             Some("NS35"),
             Component::Main,
@@ -1821,7 +1876,7 @@ mod tests {
         let ns09 = VerifiedPackage::inspect_untested_local(
             &ns09_archive,
             "bundle.zip",
-            "kingkong-2",
+            "kingkong-2-pro",
             Some("NS09"),
             Component::Main,
         )
@@ -1912,5 +1967,109 @@ mod tests {
             ),
             Err(PackageError::InvalidMember)
         ));
+    }
+
+    #[test]
+    fn inspect_untested_local_selects_exact_es_variant_and_rejects_cross_model_bins() {
+        let es_archive = zip_members(&[
+            ("ES_V4.6.bin", b"es-base"),
+            ("ES_PRO_V4.6.bin", b"es-pro"),
+            ("ES_MAX_V4.6.bin", b"es-max"),
+        ]);
+
+        for (product_id, expected_member, expected_bytes) in [
+            ("es", "ES_V4.6.bin", &b"es-base"[..]),
+            ("es-pro", "ES_PRO_V4.6.bin", &b"es-pro"[..]),
+            ("es-max", "ES_MAX_V4.6.bin", &b"es-max"[..]),
+        ] {
+            let pkg = VerifiedPackage::inspect_untested_local(
+                &es_archive,
+                "GuliKit_ES_V4.6.zip",
+                product_id,
+                None,
+                Component::Main,
+            )
+            .unwrap();
+            assert_eq!(pkg.info().member, expected_member);
+            assert_eq!(pkg.payload(), expected_bytes);
+            assert_eq!(pkg.info().version, "4.6");
+        }
+
+        // Cross-model raw .bin files are immediately refused.
+        for (filename, product_id, model_code, component) in [
+            (
+                "NS39_KK3_MAX_V5.9.bin",
+                "ns38",
+                Some("NS38"),
+                Component::Main,
+            ),
+            (
+                "NS38_KK3_PRO_V5.8.bin",
+                "ns39",
+                Some("NS39"),
+                Component::Main,
+            ),
+            ("ES_PRO_V4.6.bin", "es", None, Component::Main),
+            ("ES_V4.6.bin", "es-pro", None, Component::Main),
+            (
+                "NS69_NS68_BT_V05.bin",
+                "ns69",
+                Some("NS69"),
+                Component::Main,
+            ),
+            (
+                "NS69_TT-MAX_V7.9.bin",
+                "ns69",
+                Some("NS69"),
+                Component::Bluetooth,
+            ),
+            (
+                "PC05_V2.0.bin",
+                "kk3-hyperlink-adapter",
+                None,
+                Component::Main,
+            ),
+            (
+                "KK3_Hyperlink_Adapter_V1.1.bin",
+                "pc05",
+                Some("PC05"),
+                Component::Main,
+            ),
+        ] {
+            assert!(
+                VerifiedPackage::inspect_untested_local(
+                    b"payload", filename, product_id, model_code, component,
+                )
+                .is_err(),
+                "expected raw {filename} to be rejected for {product_id} {component:?}"
+            );
+
+            let single_zip = zip_member(filename, b"payload");
+            assert!(
+                VerifiedPackage::inspect_untested_local(
+                    &single_zip,
+                    "bundle.zip",
+                    product_id,
+                    model_code,
+                    component,
+                )
+                .is_err(),
+                "expected single-member ZIP {filename} to be rejected for {product_id} {component:?}"
+            );
+        }
+
+        // Cross-model Bluetooth PE ZIP is refused even with a valid PE layout.
+        let pe = synthetic_bt_pe(507, 512);
+        let kk3_bt_zip = zip_member("GuliKit_NS38_NS39_NS59_BT_V5.07.exe", &pe);
+        assert!(
+            VerifiedPackage::inspect_untested_local(
+                &kk3_bt_zip,
+                "GuliKit_NS38_NS39_NS59_BT_V5.07.zip",
+                "ns37",
+                Some("NS37"),
+                Component::Bluetooth,
+            )
+            .is_err()
+        );
     }
 }
