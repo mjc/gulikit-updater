@@ -1,3 +1,8 @@
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
+mod engine;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -13,7 +18,10 @@ pub(super) use windows::{Interactive, execute};
 
 use serde_json::Value;
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
 fn prepare_retained_verification<P, T>(
     retained: &mut Option<P>,
     component: gulikit_core::package::Component,
@@ -132,13 +140,16 @@ pub(super) fn record_path(path: &std::path::Path) -> Value {
     value
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
 fn read_verification_receipt(
     attempt: &std::path::Path,
     expected: Option<&super::ReceiptIdentity>,
+    read_attempt: impl FnOnce(&std::path::Path) -> Result<Vec<u8>, String>,
 ) -> Result<super::PriorAttempt, super::ApplicationError> {
-    let bytes = gulikit_platform::journal::read_attempt(attempt)
-        .map_err(super::ApplicationError::host_io)?;
+    let bytes = read_attempt(attempt).map_err(super::ApplicationError::host_io)?;
     let prior = super::PriorAttempt::parse(&bytes)?;
     prior.require_verifiable()?;
     if let Some(expected) = expected {
@@ -147,7 +158,10 @@ fn read_verification_receipt(
     Ok(prior)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
 fn prepare_retained_port<P, T>(
     retained: &mut Option<P>,
     prepare: impl FnOnce(&mut P) -> Result<T, super::ApplicationError>,
@@ -163,7 +177,10 @@ fn prepare_retained_port<P, T>(
     Ok((port, prepared))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
 fn inspect_retaining_port<P>(
     retained: &mut Option<P>,
     open: impl FnOnce() -> Result<P, super::ApplicationError>,
@@ -179,7 +196,10 @@ fn inspect_retaining_port<P>(
     Ok((retained.insert(port), raw))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
 fn read_for_interactive_inspection<P>(
     mut port: P,
     read: impl FnOnce(&mut P) -> Result<Vec<u8>, String>,
@@ -196,7 +216,10 @@ fn read_for_interactive_inspection<P>(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
 fn read_with_cleanup<P>(
     port: &mut P,
     read: impl FnOnce(&mut P) -> Result<Vec<u8>, String>,
@@ -208,7 +231,10 @@ fn read_with_cleanup<P>(
     (result, cleanup)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
 fn read_version<P>(
     port: &mut P,
     read: impl FnOnce(&mut P) -> Result<Vec<u8>, String>,
@@ -475,10 +501,18 @@ mod tests {
             gulikit_platform::journal::finalize_record(&mut file, record)
         };
         persist(record.clone());
-        let opened = read_verification_receipt(&path, None).unwrap().identity();
+        let opened =
+            read_verification_receipt(&path, None, gulikit_platform::journal::read_attempt)
+                .unwrap()
+                .identity();
         record["package"] = serde_json::to_value(&gulikit_core::package::catalog()[0]).unwrap();
         persist(record);
-        let error = read_verification_receipt(&path, Some(&opened)).unwrap_err();
+        let error = read_verification_receipt(
+            &path,
+            Some(&opened),
+            gulikit_platform::journal::read_attempt,
+        )
+        .unwrap_err();
         assert_eq!(
             error.message,
             "Attempt record changed since selection. Keep the controller unchanged; verification requires the original record."
