@@ -1,10 +1,10 @@
 use gulikit_core::{
     identity::{
         ConnectionMode, DeviceCatalog, DeviceIdentification, FlashSupport, IdentificationReport,
-        PostFlashBehavior, ProductCategory, SHARED_RUNTIME_SWITCH_PRO_USB,
-        SHARED_RUNTIME_XINPUT_USB, SHARED_RUNTIME_ZHIXU_USB, SHARED_UPDATE_BLUETOOTH_USB,
-        SHARED_UPDATE_MAIN_USB, UpdateTransport, UsbDeviceObservation, VersionReadbackSource,
-        VolumeMatchRule, identify_connected, rebind_update_attachment,
+        NS35_BOOTLOADER_USB, NS35_NORMAL_USB, PostFlashBehavior, ProductCategory,
+        SHARED_RUNTIME_SWITCH_PRO_USB, SHARED_RUNTIME_XINPUT_USB, SHARED_RUNTIME_ZHIXU_USB,
+        SHARED_UPDATE_BLUETOOTH_USB, SHARED_UPDATE_MAIN_USB, UpdateTransport, UsbDeviceObservation,
+        VersionReadbackSource, VolumeMatchRule, identify_connected, rebind_update_attachment,
         update_attachment_requires_fresh_binding,
     },
     profile::{
@@ -159,7 +159,7 @@ fn reports_no_device_and_unknown_devices_honestly() {
 
 #[test]
 fn unsupported_models_are_identified_with_unsupported_flash_and_own_guidance() {
-    let mut ns35 = obs(20, 1, UsbId::new(0x1f29, 0x87e1));
+    let mut ns35 = obs(20, 1, NS35_BOOTLOADER_USB);
     ns35.product_string = Some("GuliKit Switch 2 Dock NS35".into());
     match identify_connected(&[ns35]) {
         IdentificationReport::Single(ident) => {
@@ -1253,4 +1253,77 @@ fn prerequisite_main_version_checks_kk2_bluetooth_numerically() {
         .unwrap();
     assert_eq!(ns39_bt.prerequisite_main_version, None);
     assert!(ns39_bt.check_prerequisite_main_version(Some("1.0")).is_ok());
+}
+
+#[test]
+fn ns35_generic_asl_usb_ids_require_confirmation_and_never_claim_supported() {
+    assert_eq!(NS35_NORMAL_USB, UsbId::new(0x343c, 0x0000));
+    assert_eq!(NS35_BOOTLOADER_USB, UsbId::new(0x1f29, 0x0000));
+
+    let entry = DeviceCatalog::shared().get("ns35").expect("ns35 entry");
+    assert_eq!(entry.flash_support, FlashSupport::Unsupported);
+    assert_eq!(entry.usb_evidence.len(), 2);
+    for pattern in entry.usb_evidence {
+        assert!(
+            pattern.shared_across_models,
+            "generic ASL USB ID {} must stay marked shared_across_models",
+            pattern.usb
+        );
+        assert_eq!(pattern.manufacturer, Some("xxxxxxxx"));
+        assert_eq!(
+            pattern.product_string,
+            Some("USB Type-C Digital AV Adapter")
+        );
+    }
+
+    let mut normal = obs(60, 1, NS35_NORMAL_USB);
+    normal.manufacturer = Some("xxxxxxxx".into());
+    normal.product_string = Some("USB Type-C Digital AV Adapter".into());
+
+    let mut bootloader = obs(61, 1, NS35_BOOTLOADER_USB);
+    bootloader.manufacturer = Some("xxxxxxxx".into());
+    bootloader.product_string = Some("USB Type-C Digital AV Adapter".into());
+
+    for (device, expected_mode) in [
+        (normal.clone(), ConnectionMode::Runtime),
+        (
+            bootloader,
+            ConnectionMode::UpdateMode(ComponentKind::Other(Cow::Borrowed("dock"))),
+        ),
+    ] {
+        let ident = DeviceCatalog::shared().identify_observation(&device);
+        match &ident {
+            DeviceIdentification::FamilyAmbiguous {
+                mode,
+                family,
+                candidate_ids,
+                reason,
+                ..
+            } => {
+                assert_eq!(mode, &Some(expected_mode.clone()));
+                assert_eq!(family, "dock");
+                assert_eq!(candidate_ids, &[Cow::Borrowed("ns35")]);
+                assert!(
+                    reason.contains("confirmation"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected FamilyAmbiguous for {device:?}, got {other:?}"),
+        }
+        assert_eq!(ident.flash_support(), FlashSupport::Unsupported);
+        assert!(ident.catalog_entry().is_none());
+
+        // identify_connected must NOT promote a single generic ASL ID to Exact.
+        let report = identify_connected(std::slice::from_ref(&device));
+        assert_eq!(report, IdentificationReport::Single(ident));
+    }
+
+    // Duplicate views on the same ancestor must also stay FamilyAmbiguous.
+    let duplicate = normal.clone();
+    match identify_connected(&[normal, duplicate]) {
+        IdentificationReport::Single(ident @ DeviceIdentification::FamilyAmbiguous { .. }) => {
+            assert_eq!(ident.flash_support(), FlashSupport::Unsupported);
+        }
+        other => panic!("expected FamilyAmbiguous for duplicate NS35 views, got {other:?}"),
+    }
 }

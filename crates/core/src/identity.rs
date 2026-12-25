@@ -18,6 +18,10 @@ pub const SHARED_RUNTIME_SWITCH_PRO_USB: UsbId = UsbId::new(0x057e, 0x2009);
 pub const SHARED_UPDATE_MAIN_USB: UsbId = UsbId::new(0x34d3, 0x1100);
 /// Shared Bluetooth SCSI BOT updater USB ID observed on NS39 (`Gamepad`/`Updater`) and siblings.
 pub const SHARED_UPDATE_BLUETOOTH_USB: UsbId = UsbId::new(0x8087, 0x1024);
+/// Generic ASL normal-mode USB ID reported by NS35 firmware (not unique proof of a `GuliKit` NS35).
+pub const NS35_NORMAL_USB: UsbId = UsbId::new(0x343c, 0x0000);
+/// Generic ASL bootloader USB ID reported by NS35 firmware (not unique proof of a `GuliKit` NS35).
+pub const NS35_BOOTLOADER_USB: UsbId = UsbId::new(0x1f29, 0x0000);
 
 /// High-level hardware category in the `GuliKit` product catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -805,6 +809,19 @@ impl DeviceCatalog {
 
         let shared_usb_candidates = candidates_for_shared_usb(self, observation.usb);
         if !shared_usb_candidates.is_empty() {
+            let reason = if observation.usb == NS35_NORMAL_USB
+                || observation.usb == NS35_BOOTLOADER_USB
+            {
+                Cow::Owned(format!(
+                    "USB ID {} is a generic ASL chip-vendor default and does not prove this is a GuliKit NS35; explicit user confirmation is required",
+                    observation.usb
+                ))
+            } else {
+                Cow::Owned(format!(
+                    "USB ID {} is shared across GuliKit models and requires unambiguous model evidence",
+                    observation.usb
+                ))
+            };
             return DeviceIdentification::FamilyAmbiguous {
                 ancestor: observation.ancestor,
                 generation: observation.generation,
@@ -815,10 +832,7 @@ impl DeviceCatalog {
                     .iter()
                     .map(|id| Cow::Borrowed(*id))
                     .collect(),
-                reason: Cow::Owned(format!(
-                    "USB ID {} is shared across GuliKit models and requires unambiguous model evidence",
-                    observation.usb
-                )),
+                reason,
             };
         }
 
@@ -960,15 +974,30 @@ impl DeviceCatalog {
         first: &UsbDeviceObservation,
         per_obs: Vec<DeviceIdentification>,
     ) -> DeviceIdentification {
+        if per_obs.len() == 1 {
+            return per_obs
+                .into_iter()
+                .next()
+                .unwrap_or(DeviceIdentification::Unknown {
+                    ancestor: first.ancestor,
+                    generation: first.generation,
+                    usb: first.usb,
+                });
+        }
+
         let mut ambiguous_intersection: Option<Vec<&'static str>> = None;
         let mut ambiguous_mode: Option<ConnectionMode> = None;
+        let mut max_candidate_len: usize = 0;
+        let mut first_reason: Option<Cow<'static, str>> = None;
         for ident in &per_obs {
             if let DeviceIdentification::FamilyAmbiguous {
                 candidate_ids,
                 mode,
+                reason,
                 ..
             } = ident
             {
+                max_candidate_len = max_candidate_len.max(candidate_ids.len());
                 let ids: Vec<&'static str> = candidate_ids
                     .iter()
                     .filter_map(|id| self.get(id).map(|entry| entry.id))
@@ -979,6 +1008,9 @@ impl DeviceCatalog {
                 });
                 if ambiguous_mode.is_none() {
                     ambiguous_mode.clone_from(mode);
+                }
+                if first_reason.is_none() {
+                    first_reason = Some(reason.clone());
                 }
             }
         }
@@ -996,7 +1028,9 @@ impl DeviceCatalog {
                     ),
                 };
             }
-            if let [single] = intersected.as_slice() {
+            if let [single] = intersected.as_slice()
+                && max_candidate_len > 1
+            {
                 let entry = self
                     .get(single)
                     .expect("intersected product id always exists in catalog");
@@ -1009,6 +1043,15 @@ impl DeviceCatalog {
                     flash_support: entry.flash_support,
                 };
             }
+            let reason = if first.usb == NS35_NORMAL_USB || first.usb == NS35_BOOTLOADER_USB {
+                first_reason.unwrap_or(Cow::Borrowed(
+                    "USB ID is a generic ASL chip-vendor default and does not prove this is a GuliKit NS35; explicit user confirmation is required",
+                ))
+            } else {
+                Cow::Borrowed(
+                    "USB evidence matches multiple GuliKit models and requires explicit selection",
+                )
+            };
             return DeviceIdentification::FamilyAmbiguous {
                 ancestor: first.ancestor,
                 generation: first.generation,
@@ -1016,9 +1059,7 @@ impl DeviceCatalog {
                 mode: ambiguous_mode.or_else(|| infer_mode_from_observation(first)),
                 family: family_for_candidates(self, &intersected, None),
                 candidate_ids: intersected.into_iter().map(Cow::Borrowed).collect(),
-                reason: Cow::Borrowed(
-                    "USB evidence matches multiple GuliKit models and requires explicit selection",
-                ),
+                reason,
             };
         }
 
@@ -1130,6 +1171,14 @@ fn infer_mode_from_observation(observation: &UsbDeviceObservation) -> Option<Con
     }
     if observation.usb == SHARED_UPDATE_BLUETOOTH_USB {
         return Some(ConnectionMode::UpdateMode(ComponentKind::Bluetooth));
+    }
+    if observation.usb == NS35_NORMAL_USB {
+        return Some(ConnectionMode::Runtime);
+    }
+    if observation.usb == NS35_BOOTLOADER_USB {
+        return Some(ConnectionMode::UpdateMode(ComponentKind::Other(
+            Cow::Borrowed("dock"),
+        )));
     }
     if observation.usb == SHARED_RUNTIME_ZHIXU_USB
         || observation.usb == SHARED_RUNTIME_XINPUT_USB
@@ -1793,6 +1842,32 @@ const MAIN_VOLUME_CANDIDATE_IDS: [&str; 20] = [
 const CALIBRATION_ES: &str = "Hold L + R + D-pad Left + B for 6 seconds";
 const CALIBRATION_NEW_A: &str = "Hold L + R + D-pad Left + A for 6 seconds";
 const CALIBRATION_KK2_VIBRATE: &str = "Hold L + R + D-pad Left + A until it vibrates";
+
+const NS35_NORMAL_PATTERN: UsbEvidencePattern = UsbEvidencePattern {
+    usb: NS35_NORMAL_USB,
+    mode: ConnectionMode::Runtime,
+    shared_across_models: true,
+    manufacturer: Some("xxxxxxxx"),
+    product_string: Some("USB Type-C Digital AV Adapter"),
+    storage_vendor: None,
+    storage_product: None,
+    volume_label: None,
+    note: "Generic ASL chip-vendor default ID observed in NS35 firmware; not unique proof of a GuliKit NS35 — require explicit user confirmation.",
+};
+
+const NS35_BOOTLOADER_PATTERN: UsbEvidencePattern = UsbEvidencePattern {
+    usb: NS35_BOOTLOADER_USB,
+    mode: ConnectionMode::UpdateMode(ComponentKind::Other(Cow::Borrowed("dock"))),
+    shared_across_models: true,
+    manufacturer: Some("xxxxxxxx"),
+    product_string: Some("USB Type-C Digital AV Adapter"),
+    storage_vendor: None,
+    storage_product: None,
+    volume_label: None,
+    note: "Generic ASL chip-vendor bootloader ID observed in NS35 firmware; not unique proof of a GuliKit NS35 — require explicit user confirmation.",
+};
+
+const NS35_USB_EVIDENCE: [UsbEvidencePattern; 2] = [NS35_NORMAL_PATTERN, NS35_BOOTLOADER_PATTERN];
 
 static CATALOG: [CatalogEntry; 22] = [
     CatalogEntry {
@@ -2593,7 +2668,7 @@ static CATALOG: [CatalogEntry; 22] = [
             prerequisite_main_version: None,
             post_update_calibration: None,
         }],
-        usb_evidence: &[],
+        usb_evidence: &NS35_USB_EVIDENCE,
         notes: Some("Do not hold DOCK MODE or copy dock firmware to a controller update volume."),
     },
 ];
