@@ -181,14 +181,19 @@ fn native_cancellation_and_simulator_requests_never_enter_device_access() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn unsupported_native_record_access_is_refused_before_any_dialog() {
+    if gulikit_ui::backend::NATIVE_UPDATE_SUPPORTED {
+        return;
+    }
     let result =
         NativeDevice::default().run(Work::OpenAttempt, &AtomicBool::new(false), &mut |_| {
             panic!("unsupported record access cannot publish events")
         });
-    assert!(result.unwrap_err().contains("macOS only"));
+    assert_eq!(
+        result.unwrap_err(),
+        gulikit_ui::backend::NATIVE_UPDATE_UNAVAILABLE
+    );
 }
 
 #[test]

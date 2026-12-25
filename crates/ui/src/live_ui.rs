@@ -26,10 +26,10 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
-    not(any(target_os = "macos", test)),
+    not(any(target_os = "macos", target_os = "linux", test)),
     expect(
         dead_code,
-        reason = "Only the macOS native watcher and tests currently emit passive USB detection events."
+        reason = "Only native watchers (macOS/Linux) and tests currently emit passive USB detection events."
     )
 )]
 pub(super) enum DetectionEvent {
@@ -50,9 +50,9 @@ struct AutoDetector {
     events: Option<Receiver<DetectionEvent>>,
     allowed: Arc<AtomicBool>,
     force_rescan: Arc<AtomicBool>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -62,9 +62,9 @@ impl AutoDetector {
             events: None,
             allowed: Arc::new(AtomicBool::new(false)),
             force_rescan: Arc::new(AtomicBool::new(false)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             stop: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             handle: None,
         }
     }
@@ -75,14 +75,14 @@ impl AutoDetector {
             events: Some(events),
             allowed: Arc::new(AtomicBool::new(true)),
             force_rescan: Arc::new(AtomicBool::new(false)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             stop: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             handle: None,
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn spawn_native() -> Self {
         let (sender, receiver) = std::sync::mpsc::channel();
         let allowed = Arc::new(AtomicBool::new(true));
@@ -93,7 +93,12 @@ impl AutoDetector {
         let thread_stop = stop.clone();
         let handle = std::thread::Builder::new()
             .name("gulikit-usb-detect".into())
-            .spawn(move || watch_macos_usb(&sender, &thread_allowed, &thread_rescan, &thread_stop))
+            .spawn(move || {
+                #[cfg(target_os = "macos")]
+                watch_macos_usb(&sender, &thread_allowed, &thread_rescan, &thread_stop);
+                #[cfg(target_os = "linux")]
+                watch_linux_usb(&sender, &thread_allowed, &thread_rescan, &thread_stop);
+            })
             .ok();
         Self {
             events: handle.as_ref().map(|_| receiver),
@@ -117,7 +122,7 @@ impl AutoDetector {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Drop for AutoDetector {
     fn drop(&mut self) {
         let (lock, signal) = &*self.stop;
@@ -131,6 +136,70 @@ impl Drop for AutoDetector {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn apply_auto_detect_snapshot(
+    snapshot: gulikit_platform::discovery::AutoDetectSnapshot,
+    sender: &Sender<DetectionEvent>,
+    mounting_retries: &mut u8,
+    last_sent: &mut Option<DetectionEvent>,
+) -> bool {
+    use gulikit_platform::discovery::AutoDetectSnapshot;
+
+    match snapshot {
+        AutoDetectSnapshot::None => {
+            *mounting_retries = 0;
+            if *last_sent != Some(DetectionEvent::Detached) {
+                *last_sent = Some(DetectionEvent::Detached);
+                if sender.send(DetectionEvent::Detached).is_err() {
+                    return false;
+                }
+            }
+        }
+        AutoDetectSnapshot::MountingMain => {
+            *mounting_retries = if *mounting_retries == 0 {
+                25
+            } else {
+                *mounting_retries - 1
+            };
+        }
+        AutoDetectSnapshot::Ready(attachment) => {
+            *mounting_retries = 0;
+            let detected = DetectionEvent::Attached(DetectedController {
+                component: attachment.component,
+                attachment: gulikit_updater::updater::Attachment {
+                    ancestor: attachment.ancestor,
+                    generation: attachment.generation,
+                },
+            });
+            if *last_sent != Some(detected) {
+                *last_sent = Some(detected);
+                if sender.send(detected).is_err() {
+                    return false;
+                }
+            }
+        }
+        AutoDetectSnapshot::Ambiguous => {
+            *mounting_retries = 0;
+        }
+    }
+    true
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn wait_stop(stop: &(std::sync::Mutex<bool>, std::sync::Condvar), delay: Duration) -> bool {
+    let (lock, signal) = stop;
+    let guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *guard {
+        return true;
+    }
+    let (guard, _) = signal
+        .wait_timeout(guard, delay)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard
+}
+
 #[cfg(target_os = "macos")]
 fn watch_macos_usb(
     sender: &Sender<DetectionEvent>,
@@ -138,8 +207,6 @@ fn watch_macos_usb(
     force_rescan: &AtomicBool,
     stop: &(std::sync::Mutex<bool>, std::sync::Condvar),
 ) {
-    use gulikit_platform::discovery::AutoDetectSnapshot;
-
     let watch = gulikit_platform::macos::TopologyWatch::open().ok();
     let mut last_epoch: Option<u64> = None;
     let mut mounting_retries = 0_u8;
@@ -164,44 +231,15 @@ fn watch_macos_usb(
             };
             if should_scan {
                 last_epoch = current_epoch;
-                if let Ok(snapshot) = gulikit_platform::macos::discover() {
-                    match snapshot.auto_detect() {
-                        AutoDetectSnapshot::None => {
-                            mounting_retries = 0;
-                            if last_sent != Some(DetectionEvent::Detached) {
-                                last_sent = Some(DetectionEvent::Detached);
-                                if sender.send(DetectionEvent::Detached).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                        AutoDetectSnapshot::MountingMain => {
-                            mounting_retries = if mounting_retries == 0 {
-                                25
-                            } else {
-                                mounting_retries - 1
-                            };
-                        }
-                        AutoDetectSnapshot::Ready(attachment) => {
-                            mounting_retries = 0;
-                            let detected = DetectionEvent::Attached(DetectedController {
-                                component: attachment.component,
-                                attachment: gulikit_updater::updater::Attachment {
-                                    ancestor: attachment.ancestor,
-                                    generation: attachment.generation,
-                                },
-                            });
-                            if last_sent != Some(detected) {
-                                last_sent = Some(detected);
-                                if sender.send(detected).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                        AutoDetectSnapshot::Ambiguous => {
-                            mounting_retries = 0;
-                        }
-                    }
+                if let Ok(snapshot) = gulikit_platform::macos::discover()
+                    && !apply_auto_detect_snapshot(
+                        snapshot.auto_detect(),
+                        sender,
+                        &mut mounting_retries,
+                        &mut last_sent,
+                    )
+                {
+                    return;
                 }
             }
         } else {
@@ -212,17 +250,50 @@ fn watch_macos_usb(
         } else {
             Duration::from_millis(200)
         };
-        let (lock, signal) = stop;
-        let guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard {
+        if wait_stop(stop, delay) {
             return;
         }
-        let (guard, _) = signal
-            .wait_timeout(guard, delay)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard {
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn watch_linux_usb(
+    sender: &Sender<DetectionEvent>,
+    allowed: &AtomicBool,
+    force_rescan: &AtomicBool,
+    stop: &(std::sync::Mutex<bool>, std::sync::Condvar),
+) {
+    let mut mounting_retries = 0_u8;
+    let mut last_sent: Option<DetectionEvent> = None;
+    let mut was_allowed = false;
+
+    loop {
+        if allowed.load(Ordering::Acquire) {
+            let rescan = force_rescan.swap(false, Ordering::AcqRel);
+            if !was_allowed || rescan {
+                was_allowed = true;
+                last_sent = None;
+                mounting_retries = 0;
+            }
+            if let Ok(snapshot) = gulikit_platform::linux_sysfs::discover()
+                && !apply_auto_detect_snapshot(
+                    snapshot.auto_detect(),
+                    sender,
+                    &mut mounting_retries,
+                    &mut last_sent,
+                )
+            {
+                return;
+            }
+        } else {
+            was_allowed = false;
+        }
+        let delay = if mounting_retries > 0 {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(500)
+        };
+        if wait_stop(stop, delay) {
             return;
         }
     }
@@ -544,8 +615,7 @@ fn present_state(ui: &AppWindow, app: &LiveApp, archive: &ArchiveBrowser) {
     state.can_reinstall =
         v.can_reinstall && !archive.is_busy() && (ui.get_demo_mode() || NATIVE_UPDATE_SUPPORTED);
     state.can_choose_package = v.can_choose_package;
-    state.can_open_attempt =
-        v.can_open_attempt && (ui.get_demo_mode() || cfg!(target_os = "macos"));
+    state.can_open_attempt = v.can_open_attempt && (ui.get_demo_mode() || NATIVE_UPDATE_SUPPORTED);
     state.can_switch_component = v.can_switch_component && !archive.is_busy();
     state.can_troubleshoot = v.can_troubleshoot;
     state.can_dismiss_verification = v.can_dismiss_verification;
@@ -816,7 +886,7 @@ fn bind_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
         let (weak, driver) = (ui.as_weak(), driver.clone());
         ui.on_choose_file(move || act(&weak, &driver, LiveApp::choose_package));
     }
-    if demo || cfg!(target_os = "macos") {
+    if demo || NATIVE_UPDATE_SUPPORTED {
         let (weak, driver) = (ui.as_weak(), driver.clone());
         ui.on_open_attempt(move || act(&weak, &driver, LiveApp::open_attempt));
     }
@@ -955,13 +1025,13 @@ pub fn create_mode(
     demo: bool,
 ) -> Result<(AppWindow, slint::Timer), slint::PlatformError> {
     let (archive, archive_events) = ArchiveBrowser::spawn(cache_directory(), !demo);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let auto_detect = if demo {
         AutoDetector::disabled()
     } else {
         AutoDetector::spawn_native()
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let auto_detect = AutoDetector::disabled();
     create_mode_inner(
         requests,
@@ -1115,7 +1185,102 @@ fn create_mode_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::update_log;
+    use super::{DetectionEvent, apply_auto_detect_snapshot, update_log};
+    use gulikit_core::package::Component;
+    use gulikit_platform::discovery::{AutoDetectSnapshot, DetectedAttachment};
+    use gulikit_ui::live::DetectedController;
+    use gulikit_updater::updater::Attachment;
+
+    #[test]
+    fn auto_detect_snapshot_transitions_match_across_native_watchers() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut retries = 0_u8;
+        let mut last_sent = None;
+
+        // None sends Detached once and deduplicates repeats.
+        assert!(apply_auto_detect_snapshot(
+            AutoDetectSnapshot::None,
+            &sender,
+            &mut retries,
+            &mut last_sent,
+        ));
+        assert!(apply_auto_detect_snapshot(
+            AutoDetectSnapshot::None,
+            &sender,
+            &mut retries,
+            &mut last_sent,
+        ));
+        assert_eq!(receiver.try_recv().unwrap(), DetectionEvent::Detached);
+        assert!(receiver.try_recv().is_err());
+
+        // MountingMain arms and decrements retry counter without emitting an event.
+        assert!(apply_auto_detect_snapshot(
+            AutoDetectSnapshot::MountingMain,
+            &sender,
+            &mut retries,
+            &mut last_sent,
+        ));
+        assert_eq!(retries, 25);
+        assert!(apply_auto_detect_snapshot(
+            AutoDetectSnapshot::MountingMain,
+            &sender,
+            &mut retries,
+            &mut last_sent,
+        ));
+        assert_eq!(retries, 24);
+        assert!(receiver.try_recv().is_err());
+
+        // Ready clears retries, emits Attached once, and deduplicates repeats.
+        let attached = DetectedAttachment {
+            component: Component::Main,
+            ancestor: 7,
+            generation: 9,
+        };
+        assert!(apply_auto_detect_snapshot(
+            AutoDetectSnapshot::Ready(attached),
+            &sender,
+            &mut retries,
+            &mut last_sent,
+        ));
+        assert_eq!(retries, 0);
+        assert!(apply_auto_detect_snapshot(
+            AutoDetectSnapshot::Ready(attached),
+            &sender,
+            &mut retries,
+            &mut last_sent,
+        ));
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            DetectionEvent::Attached(DetectedController {
+                component: Component::Main,
+                attachment: Attachment {
+                    ancestor: 7,
+                    generation: 9,
+                },
+            })
+        );
+        assert!(receiver.try_recv().is_err());
+
+        // Ambiguous clears retries without replacing last_sent.
+        retries = 5;
+        assert!(apply_auto_detect_snapshot(
+            AutoDetectSnapshot::Ambiguous,
+            &sender,
+            &mut retries,
+            &mut last_sent,
+        ));
+        assert_eq!(retries, 0);
+        assert!(receiver.try_recv().is_err());
+
+        // Dropped receiver stops the watcher cleanly.
+        drop(receiver);
+        assert!(!apply_auto_detect_snapshot(
+            AutoDetectSnapshot::None,
+            &sender,
+            &mut retries,
+            &mut last_sent,
+        ));
+    }
 
     #[test]
     fn log_rendering_preserves_entries_and_reuses_unchanged_storage() {

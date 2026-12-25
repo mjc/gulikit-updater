@@ -342,8 +342,9 @@ fn controller_and_button_guidance_survive_display_scale_changes() {
 fn native_record_control_matches_platform_verification_support() {
     let app = LiveHarness::new();
     let record = element(&app.ui, "Open record…");
-    assert_eq!(record.accessible_enabled(), Some(cfg!(target_os = "macos")));
-    if !cfg!(target_os = "macos") {
+    let supported = gulikit_ui::backend::NATIVE_UPDATE_SUPPORTED;
+    assert_eq!(record.accessible_enabled(), Some(supported));
+    if !supported {
         click(&app.ui, "Open record…");
         assert!(app.work.try_recv().is_err());
     }

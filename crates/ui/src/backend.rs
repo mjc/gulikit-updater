@@ -51,7 +51,7 @@ impl NativeDevice {
 }
 pub const NATIVE_UPDATE_SUPPORTED: bool =
     gulikit_platform::host::Host::current().supports_native_updates();
-pub const NATIVE_UPDATE_UNAVAILABLE: &str = "Native device updates currently support macOS only.";
+pub const NATIVE_UPDATE_UNAVAILABLE: &str = "Native device updates are unavailable on this host.";
 impl Device for NativeDevice {
     fn run(
         &mut self,
@@ -466,8 +466,8 @@ fn choose_package(
 }
 
 fn open_attempt(record_directory: Option<&Path>) -> Result<Event, String> {
-    if !cfg!(target_os = "macos") {
-        return Err("Native verification currently supports macOS only.".into());
+    if !NATIVE_UPDATE_SUPPORTED {
+        return Err(NATIVE_UPDATE_UNAVAILABLE.into());
     }
     let mut dialog = rfd::FileDialog::new()
         .set_title("Open an update record for fresh verification")
@@ -478,16 +478,8 @@ fn open_attempt(record_directory: Option<&Path>) -> Result<Event, String> {
     let Some(path) = dialog.pick_file() else {
         return Ok(Event::Cancelled);
     };
-    #[cfg(unix)]
-    {
-        let prior = updater::PriorAttempt::parse(&gulikit_platform::journal::read_attempt(&path)?)?;
-        Ok(Event::Prior { path, prior })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Err("Native verification currently supports macOS only.".into())
-    }
+    let prior = updater::PriorAttempt::parse(&gulikit_platform::journal::read_attempt(&path)?)?;
+    Ok(Event::Prior { path, prior })
 }
 
 fn verify(

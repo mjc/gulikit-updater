@@ -1,12 +1,13 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use gulikit_core::{
     identity::{
-        CatalogEntry, DeviceCatalog, DeviceIdentification, FlashSupport, IdentificationReport,
-        ProductCategory,
+        CatalogEntry, ComponentSpec, DeviceCatalog, DeviceIdentification, FlashSupport,
+        IdentificationReport, ProductCategory, UpdateTransport,
     },
-    package::{Component, Model, catalog},
+    package::{Component, Model, VerifiedPackage, catalog},
+    profile::ComponentKind,
 };
-use gulikit_platform::inspect_package;
+use gulikit_platform::{inspect_package, inspect_untested_local_package};
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -34,8 +35,14 @@ enum Command {
     Probe {
         #[arg(long)]
         component: Component,
-        #[arg(long, required = true)]
+        /// Catalog product ID (for example, ns39, ns38, es, pc05, or ns35). Defaults to legacy NS39 mode.
+        #[arg(long)]
+        product: Option<String>,
+        #[arg(long)]
         confirm_ns39: bool,
+        /// Acknowledge that non-NS39 products have not been verified on physical hardware.
+        #[arg(long)]
+        confirm_untested: bool,
         #[arg(long)]
         json: bool,
     },
@@ -48,12 +55,23 @@ enum Command {
         /// Permit reflashing the same reviewed firmware version to repair a controller.
         #[arg(long, conflicts_with = "allow_downgrade")]
         allow_reinstall: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            required = false,
+            required_unless_present = "product",
+            default_value_if("product", clap::builder::ArgPredicate::IsPresent, "kk3-max")
+        )]
         model: Model,
+        /// Catalog product ID (for example, ns39, ns38, es, pc05, or ns35). Defaults to legacy NS39 mode.
+        #[arg(long)]
+        product: Option<String>,
         #[arg(long)]
         component: Component,
-        #[arg(long, required = true)]
+        #[arg(long)]
         confirm_ns39: bool,
+        /// Acknowledge that non-NS39 products have not been verified on physical hardware.
+        #[arg(long)]
+        confirm_untested: bool,
         #[arg(long)]
         record: PathBuf,
         #[arg(long)]
@@ -65,8 +83,11 @@ enum Command {
         /// New host record linking this fresh readback to the original attempt.
         #[arg(long)]
         record: PathBuf,
-        #[arg(long, required = true)]
+        #[arg(long)]
         confirm_ns39: bool,
+        /// Acknowledge verifying a non-NS39 attempt receipt that is untested on hardware.
+        #[arg(long)]
+        confirm_untested: bool,
         #[arg(long, required = true)]
         confirm_same_controller: bool,
         #[arg(long)]
@@ -132,16 +153,115 @@ impl From<CatalogCategory> for ProductCategory {
 
 #[derive(Subcommand)]
 enum PackageCommand {
-    /// Validate an original official ZIP and inspect its selected payload.
+    /// Validate an original official ZIP (or a local .zip/.bin/.exe for --product) and inspect its payload.
     Inspect {
         path: PathBuf,
-        #[arg(long)]
+        #[arg(
+            long,
+            required = false,
+            required_unless_present = "product",
+            default_value_if("product", clap::builder::ArgPredicate::IsPresent, "kk3-max")
+        )]
         model: Model,
+        /// Catalog product ID (for example, ns39, ns38, es, pc05, or ns35).
+        #[arg(long)]
+        product: Option<String>,
         #[arg(long)]
         component: Component,
         #[arg(long)]
         json: bool,
     },
+}
+
+pub(crate) struct ResolvedProduct {
+    pub(crate) entry: &'static CatalogEntry,
+    pub(crate) spec: &'static ComponentSpec,
+    pub(crate) allow_missing_version_file: bool,
+    pub(crate) mass_storage_override: bool,
+    pub(crate) hardware_verified: bool,
+}
+
+const fn component_slot(kind: &ComponentKind) -> Component {
+    match kind {
+        ComponentKind::Bluetooth => Component::Bluetooth,
+        ComponentKind::Main | ComponentKind::Other(_) => Component::Main,
+    }
+}
+
+fn resolve_product(product_id: &str, component: Component) -> Result<ResolvedProduct, AppError> {
+    let entry = DeviceCatalog::shared()
+        .entries()
+        .iter()
+        .find(|entry| entry.id.eq_ignore_ascii_case(product_id))
+        .ok_or_else(|| {
+            AppError::new(
+                "unknown_product",
+                2,
+                format!("Unknown catalog product '{product_id}'."),
+            )
+        })?;
+    let spec = entry
+        .components
+        .iter()
+        .find(|spec| component_slot(&spec.component) == component)
+        .ok_or_else(|| {
+            AppError::new(
+                "unsupported_component",
+                2,
+                format!(
+                    "{} has no {component} firmware component.",
+                    entry.display_name
+                ),
+            )
+        })?;
+    let mass_storage_override =
+        component == Component::Bluetooth && spec.transport == UpdateTransport::MassStorageVolume;
+    let allow_missing_version_file = spec.allows_missing_version_file();
+    let hardware_verified = entry.flash_support.is_supported();
+    Ok(ResolvedProduct {
+        entry,
+        spec,
+        allow_missing_version_file,
+        mass_storage_override,
+        hardware_verified,
+    })
+}
+
+fn untested_warning_for_name(display_name: &str, product_id: &str) -> String {
+    format!(
+        "WARNING: Untested — at your own risk. Hardware flashing for {display_name} ({product_id}) has not been verified on physical hardware."
+    )
+}
+
+fn inspect_for_product(
+    path: &std::path::Path,
+    model: Model,
+    component: Component,
+    resolved: Option<&ResolvedProduct>,
+) -> Result<VerifiedPackage, AppError> {
+    match resolved {
+        Some(resolved) if !resolved.hardware_verified => {
+            let package = inspect_untested_local_package(
+                path,
+                resolved.entry.id,
+                resolved.entry.model_code,
+                component,
+            )?;
+            resolved
+                .spec
+                .check_firmware_filename(&package.info().member)
+                .map_err(|message| AppError::new("package_rejected", 3, message))?;
+            Ok(package)
+        }
+        _ => Ok(inspect_package(path, model, component)?),
+    }
+}
+
+fn annotate_untested_json(value: &mut serde_json::Value, product_id: &str, verified: bool) {
+    if let Some(object) = value.as_object_mut() {
+        object.insert("product".into(), serde_json::json!(product_id));
+        object.insert("hardware_verified".into(), serde_json::json!(verified));
+    }
 }
 
 fn write_json(writer: impl Write, mut body: serde_json::Value) -> io::Result<()> {
@@ -202,7 +322,7 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitC
                 | Command::Verify { json, .. } => *json,
                 _ => unreachable!(),
             };
-            write_native_result(native_command(command), json, out, err)
+            write_native_result(native_command(command, json, err)?, json, out, err)
         }
         Command::Catalog {
             product,
@@ -236,47 +356,79 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitC
                 PackageCommand::Inspect {
                     path,
                     model,
+                    product,
                     component,
                     json,
                 },
-        } => match inspect_package(&path, model, component) {
-            Ok(package) => {
-                if json {
-                    write_json(out, serde_json::json!({"package": package.info()}))?;
+        } => run_package_inspect(&path, model, product.as_deref(), component, json, out, err),
+    }
+}
+
+fn run_package_inspect(
+    path: &std::path::Path,
+    model: Model,
+    product: Option<&str>,
+    component: Component,
+    json: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<ExitCode> {
+    let resolved = match product {
+        Some(product_id) => match resolve_product(product_id, component) {
+            Ok(resolved) => Some(resolved),
+            Err(error) => return write_error_only(&error, json, err),
+        },
+        None => None,
+    };
+    match inspect_for_product(path, model, component, resolved.as_ref()) {
+        Ok(package) => {
+            if json {
+                let mut body = serde_json::json!({"package": package.info()});
+                if let Some(resolved) = &resolved {
+                    annotate_untested_json(
+                        &mut body,
+                        resolved.entry.id,
+                        resolved.hardware_verified,
+                    );
+                }
+                write_json(out, body)?;
+            } else {
+                let info = package.info();
+                if let Some(resolved) = &resolved
+                    && !resolved.hardware_verified
+                {
+                    writeln!(
+                        out,
+                        "{}",
+                        untested_warning_for_name(resolved.entry.display_name, resolved.entry.id)
+                    )?;
+                    writeln!(
+                        out,
+                        "Local package: {} {} {}",
+                        resolved.entry.id, info.component, info.version
+                    )?;
                 } else {
-                    let info = package.info();
                     writeln!(
                         out,
                         "Reviewed package: {} {} {}",
                         info.model, info.component, info.version
                     )?;
-                    writeln!(out, "Member: {}", info.member)?;
-                    writeln!(
-                        out,
-                        "Payload: {} bytes\nSHA-256: {}",
-                        info.payload_size, info.payload_sha256
-                    )?;
-                    writeln!(out, "Source: {}", info.source_url)?;
-                    writeln!(
-                        out,
-                        "Package inspection only; installed firmware has not been checked."
-                    )?;
                 }
-                Ok(ExitCode::SUCCESS)
+                writeln!(out, "Member: {}", info.member)?;
+                writeln!(
+                    out,
+                    "Payload: {} bytes\nSHA-256: {}",
+                    info.payload_size, info.payload_sha256
+                )?;
+                writeln!(out, "Source: {}", info.source_url)?;
+                writeln!(
+                    out,
+                    "Package inspection only; installed firmware has not been checked."
+                )?;
             }
-            Err(error) => {
-                let error = AppError::from(error);
-                if json {
-                    write_json(
-                        err,
-                        serde_json::json!({"error": {"kind": error.kind, "message": error.message}}),
-                    )?;
-                } else {
-                    writeln!(err, "{}", error.message)?;
-                }
-                Ok(ExitCode::from(error.code))
-            }
-        },
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => write_error_only(&error, json, err),
     }
 }
 
@@ -486,28 +638,311 @@ fn write_single_identification(
 
 use gulikit_updater::updater::ApplicationError as AppError;
 
-fn native_command(command: Command) -> Result<serde_json::Value, AppError> {
-    #[cfg(target_os = "macos")]
-    if let Command::Update {
-        component: Component::Main,
-        ..
-    } = &command
+fn write_error_only(error: &AppError, json: bool, err: &mut impl Write) -> io::Result<ExitCode> {
+    if json {
+        write_json(
+            err,
+            serde_json::json!({"error": {"kind": error.kind, "message": error.message}}),
+        )?;
+    } else {
+        writeln!(err, "{}", error.message)?;
+    }
+    Ok(ExitCode::from(error.code))
+}
+
+fn require_product_confirmation(
+    action: &str,
+    resolved: Option<&ResolvedProduct>,
+    confirm_ns39: bool,
+    confirm_untested: bool,
+) -> Result<(), AppError> {
+    match resolved {
+        Some(resolved) if !resolved.hardware_verified => {
+            if confirm_untested {
+                Ok(())
+            } else {
+                Err(AppError::new(
+                    "confirmation_required",
+                    2,
+                    format!(
+                        "{action} {} ({}) is untested and requires --confirm-untested.",
+                        resolved.entry.display_name, resolved.entry.id
+                    ),
+                ))
+            }
+        }
+        _ => {
+            if confirm_ns39 {
+                Ok(())
+            } else {
+                Err(AppError::new(
+                    "confirmation_required",
+                    2,
+                    format!("{action} NS39 (KK3 Max) requires --confirm-ns39."),
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn supervise_untested_update(
+    path: PathBuf,
+    record: PathBuf,
+    package: &VerifiedPackage,
+    resolved: &ResolvedProduct,
+    allow_downgrade: bool,
+    allow_reinstall: bool,
+) -> Result<serde_json::Value, AppError> {
+    use gulikit_core::version::VersionPolicy;
+    use gulikit_updater::supervision::{self, MainUpdate};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancelled);
+    ctrlc::set_handler(move || flag.store(true, Ordering::Release))
+        .map_err(|error| error.to_string())?;
+    supervision::update(
+        MainUpdate {
+            archive: path,
+            record,
+            model: package.info().model,
+            confirm_ns39: true,
+            policy: if allow_downgrade {
+                VersionPolicy::AllowDowngrade
+            } else if allow_reinstall {
+                VersionPolicy::AllowReinstall
+            } else {
+                VersionPolicy::UpgradeOnly
+            },
+            expected_attachment: None,
+            expected_package: Some(package.info().clone()),
+            receipt_owner: None,
+            allow_missing_version_file: resolved.allow_missing_version_file,
+            mass_storage_override: resolved.mass_storage_override,
+            product_id: Some(resolved.entry.id.to_owned()),
+            product_model_code: resolved.entry.model_code.map(str::to_owned),
+        },
+        &mut || cancelled.load(Ordering::Acquire),
+        &mut |_| {},
+    )
+}
+
+fn maybe_warn_untested(
+    resolved: Option<&ResolvedProduct>,
+    json: bool,
+    err: &mut impl Write,
+) -> io::Result<Option<&'static str>> {
+    if let Some(resolved) = resolved
+        && !resolved.hardware_verified
     {
-        return main_supervision::update(command);
+        if !json {
+            writeln!(
+                err,
+                "{}",
+                untested_warning_for_name(resolved.entry.display_name, resolved.entry.id)
+            )?;
+        }
+        return Ok(Some(resolved.entry.id));
+    }
+    Ok(None)
+}
+
+fn finish_untested(
+    mut result: Result<serde_json::Value, AppError>,
+    untested_id: Option<&str>,
+) -> Result<serde_json::Value, AppError> {
+    if let (Ok(value), Some(product_id)) = (&mut result, untested_id) {
+        annotate_untested_json(value, product_id, false);
+    }
+    result
+}
+
+fn resolve_optional_product(
+    product: Option<&str>,
+    component: Component,
+) -> Result<Option<ResolvedProduct>, AppError> {
+    product.map(|id| resolve_product(id, component)).transpose()
+}
+
+fn run_probe_command(
+    command: Command,
+    json: bool,
+    err: &mut impl Write,
+) -> io::Result<Result<serde_json::Value, AppError>> {
+    let Command::Probe {
+        component,
+        ref product,
+        confirm_ns39,
+        confirm_untested,
+        ..
+    } = command
+    else {
+        unreachable!();
+    };
+    let resolved = match resolve_optional_product(product.as_deref(), component) {
+        Ok(resolved) => resolved,
+        Err(error) => return Ok(Err(error)),
+    };
+    if let Err(error) =
+        require_product_confirmation("Probing", resolved.as_ref(), confirm_ns39, confirm_untested)
+    {
+        return Ok(Err(error));
+    }
+    let untested_id = maybe_warn_untested(resolved.as_ref(), json, err)?;
+    Ok(finish_untested(
+        native::execute(command, None, resolved.as_ref()),
+        untested_id,
+    ))
+}
+
+fn run_update_command(
+    command: Command,
+    json: bool,
+    err: &mut impl Write,
+) -> io::Result<Result<serde_json::Value, AppError>> {
+    let Command::Update {
+        ref path,
+        allow_downgrade,
+        allow_reinstall,
+        model,
+        ref product,
+        component,
+        confirm_ns39,
+        confirm_untested,
+        ref record,
+        ..
+    } = command
+    else {
+        unreachable!();
+    };
+    let resolved = match resolve_optional_product(product.as_deref(), component) {
+        Ok(resolved) => resolved,
+        Err(error) => return Ok(Err(error)),
+    };
+    if let Err(error) = require_product_confirmation(
+        "Updating",
+        resolved.as_ref(),
+        confirm_ns39,
+        confirm_untested,
+    ) {
+        return Ok(Err(error));
+    }
+    let untested_id = maybe_warn_untested(resolved.as_ref(), json, err)?;
+    let use_legacy_main_supervision = cfg!(target_os = "macos")
+        && component == Component::Main
+        && resolved.as_ref().is_none_or(|r| r.hardware_verified);
+    if use_legacy_main_supervision {
+        #[cfg(target_os = "macos")]
+        return Ok(main_supervision::update(command));
     }
     // Package rejection precedes device access and attempt-file creation on every OS.
-    let package = if let Command::Update {
-        path,
-        model,
-        component,
-        ..
-    } = &command
-    {
-        Some(inspect_package(path, *model, *component)?)
-    } else {
-        None
+    let package = match inspect_for_product(path, model, component, resolved.as_ref()) {
+        Ok(package) => package,
+        Err(error) => return Ok(Err(error)),
     };
-    native::execute(command, package)
+    #[cfg(target_os = "macos")]
+    if let Some(resolved) = resolved.as_ref()
+        && !resolved.hardware_verified
+        && resolved.spec.transport == UpdateTransport::MassStorageVolume
+    {
+        let result = supervise_untested_update(
+            path.clone(),
+            record.clone(),
+            &package,
+            resolved,
+            allow_downgrade,
+            allow_reinstall,
+        );
+        return Ok(finish_untested(result, untested_id));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (allow_downgrade, allow_reinstall, record);
+    Ok(finish_untested(
+        native::execute(command, Some(package), resolved.as_ref()),
+        untested_id,
+    ))
+}
+
+fn run_verify_command(
+    command: Command,
+    json: bool,
+    err: &mut impl Write,
+) -> io::Result<Result<serde_json::Value, AppError>> {
+    let Command::Verify {
+        ref attempt,
+        confirm_ns39,
+        confirm_untested,
+        ..
+    } = command
+    else {
+        unreachable!();
+    };
+    if !confirm_ns39 && !confirm_untested {
+        return Ok(Err(AppError::new(
+            "confirmation_required",
+            2,
+            "Verify requires --confirm-ns39 or --confirm-untested.".into(),
+        )));
+    }
+    let mut untested_id: Option<String> = None;
+    if !confirm_ns39 && confirm_untested {
+        let bytes = match gulikit_platform::journal::read_attempt(attempt) {
+            Ok(bytes) => bytes,
+            Err(error) => return Ok(Err(AppError::host_io(error))),
+        };
+        if let Ok(prior) = gulikit_updater::updater::PriorAttempt::parse(&bytes) {
+            let receipt_product = prior.record["package"]["product_id"].as_str();
+            match receipt_product {
+                None => {
+                    return Ok(Err(AppError::new(
+                        "confirmation_required",
+                        2,
+                        "Verifying an NS39 (KK3 Max) attempt receipt requires --confirm-ns39."
+                            .into(),
+                    )));
+                }
+                Some(id) if id.eq_ignore_ascii_case("ns39") => {
+                    return Ok(Err(AppError::new(
+                        "confirmation_required",
+                        2,
+                        "Verifying an NS39 (KK3 Max) attempt receipt requires --confirm-ns39."
+                            .into(),
+                    )));
+                }
+                Some(id) => {
+                    if !json {
+                        let name = DeviceCatalog::shared()
+                            .get(id)
+                            .map_or(id, |entry| entry.display_name);
+                        writeln!(err, "{}", untested_warning_for_name(name, id))?;
+                    }
+                    untested_id = Some(id.to_owned());
+                }
+            }
+        }
+    }
+    Ok(finish_untested(
+        native::execute(command, None, None),
+        untested_id.as_deref(),
+    ))
+}
+
+fn native_command(
+    command: Command,
+    json: bool,
+    err: &mut impl Write,
+) -> io::Result<Result<serde_json::Value, AppError>> {
+    match command {
+        Command::Devices { .. } => Ok(native::execute(command, None, None)),
+        Command::Probe { .. } => run_probe_command(command, json, err),
+        Command::Update { .. } => run_update_command(command, json, err),
+        Command::Verify { .. } => run_verify_command(command, json, err),
+        _ => unreachable!(),
+    }
 }
 fn outcome_code(value: &serde_json::Value) -> u8 {
     if value.pointer("/transfer/outcome").and_then(|v| v.as_str()) == Some("outcome_unknown") {

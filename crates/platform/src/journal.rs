@@ -5,21 +5,19 @@ use serde::Serialize;
 use serde_json::json;
 use std::{fs::File, io::Write};
 
-#[cfg(unix)]
 const ATTEMPT_SIZE_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// Open the attempt itself without following a symlink or waiting for a FIFO writer.
-#[cfg(unix)]
 ///
 /// # Errors
 ///
-/// Returns an error for a symlink, nonregular or unreadable file, an oversized record, or a read failure.
+/// Returns an error for a symlink, reparse point, nonregular or unreadable file, an oversized record, or a read failure.
+#[cfg(unix)]
 pub fn read_attempt(path: &std::path::Path) -> Result<Vec<u8>, String> {
     use nix::{
         fcntl::{OFlag, open},
         sys::stat::Mode,
     };
-    use std::io::Read;
     let file = File::from(
         open(
             path,
@@ -28,8 +26,76 @@ pub fn read_attempt(path: &std::path::Path) -> Result<Vec<u8>, String> {
         )
         .map_err(|error| format!("Attempt record must be a readable regular file: {error}"))?,
     );
+    read_bounded_attempt(file)
+}
+
+/// Open the attempt itself without following a symlink or reparse point.
+///
+/// # Errors
+///
+/// Returns an error for a symlink, reparse point, nonregular or unreadable file, an oversized record, or a read failure.
+#[cfg(not(unix))]
+pub fn read_attempt(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let link_meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("Attempt record must be a readable regular file: {error}"))?;
+    if !is_non_reparse_file(&link_meta) {
+        return Err("Attempt record must be a regular file".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT opens the target entry itself instead of following it.
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| format!("Attempt record must be a readable regular file: {error}"))?;
+    read_bounded_attempt(file)
+}
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(not(unix))]
+fn is_non_reparse_file(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_type().is_file()
+            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_file()
+    }
+}
+
+#[cfg(not(unix))]
+fn is_non_reparse_dir(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_type().is_dir()
+            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_dir()
+    }
+}
+
+fn read_bounded_attempt(file: File) -> Result<Vec<u8>, String> {
+    use std::io::Read;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
-    if !metadata.is_file() {
+    #[cfg(unix)]
+    let regular = metadata.is_file();
+    #[cfg(not(unix))]
+    let regular = is_non_reparse_file(&metadata);
+    if !regular {
         return Err("Attempt record must be a regular file".into());
     }
     // The largest curated Bluetooth release has 706 blocks. Recording a
@@ -959,11 +1025,11 @@ mod verification_tests {
 }
 
 /// Create one exclusive host record and durably publish its directory entry.
-#[cfg(unix)]
 ///
 /// # Errors
 ///
 /// Returns an error if the host directory cannot be opened safely, resides on excluded device storage, or record creation and directory syncing fail.
+#[cfg(unix)]
 pub fn create_host_record(
     path: &std::path::Path,
     excluded_devices: &[u64],
@@ -994,6 +1060,48 @@ pub fn create_host_record(
         );
     }
     create_in_directory(&directory, name, File::sync_all)
+}
+
+/// Create one exclusive host record without following symlinks or reparse points.
+///
+/// Non-Unix callers must ensure `path` points to host storage outside the controller volume;
+/// `excluded_devices` holds Unix `st_dev` identifiers and is ignored on this target.
+///
+/// # Errors
+///
+/// Returns an error if `path` lacks a filename, its parent is not a regular directory,
+/// the target already exists, or creation and syncing fail.
+#[cfg(not(unix))]
+pub fn create_host_record(
+    path: &std::path::Path,
+    _excluded_devices: &[u64],
+) -> Result<File, String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let _name = path
+        .file_name()
+        .ok_or("Attempt record requires a filename")?;
+    let parent_meta = std::fs::symlink_metadata(parent).map_err(|error| error.to_string())?;
+    if !is_non_reparse_dir(&parent_meta) {
+        return Err("Attempt record directory must be a regular directory".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|error| error.to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !is_non_reparse_file(&metadata) {
+        return Err("Attempt record must be a regular file".into());
+    }
+    file.sync_all()
+        .map_err(|error| format!("Host record could not be persisted: {error}"))?;
+    Ok(file)
 }
 #[cfg(unix)]
 fn create_in_directory(
