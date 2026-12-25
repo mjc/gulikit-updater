@@ -1,12 +1,17 @@
-# Least-privilege udev rules for GuliKit KK3 Max (NS39) update modes.
+# Least-privilege udev rules for GuliKit firmware update modes.
 # Uses systemd-logind uaccess instead of world-writable permissions or root.
 #
 # Install:
 #   sudo install -Dm644 70-gulikit-updater.rules /etc/udev/rules.d/70-gulikit-updater.rules
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
 
-# GuliKit NS39 Main update mode
+# GuliKit Main mass-storage update mode
 SUBSYSTEM=="usb", ATTR{idVendor}=="34d3", ATTR{idProduct}=="1100", TAG+="uaccess"
 
-# GuliKit NS39 Bluetooth update mode
+# GuliKit Bluetooth SCSI BOT update mode (includes /dev/sg* access)
 SUBSYSTEM=="usb", ATTR{idVendor}=="8087", ATTR{idProduct}=="1024", TAG+="uaccess"
+SUBSYSTEM=="scsi_generic", ATTRS{idVendor}=="8087", ATTRS{idProduct}=="1024", TAG+="uaccess"
+
+# GuliKit Switch 2 Dock (NS35) USB EP0 update mode (normal and bootloader)
+SUBSYSTEM=="usb", ATTR{idVendor}=="343c", ATTR{idProduct}=="0000", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="1f29", ATTR{idProduct}=="0000", TAG+="uaccess"

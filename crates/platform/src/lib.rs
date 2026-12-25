@@ -1,13 +1,17 @@
 //! Host I/O adapters. Firmware compatibility decisions belong to the core.
 #![deny(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "macos")]
 pub mod macos_helper;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 pub mod acquisition;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 mod completion;
 pub mod discovery;
 pub mod host;

@@ -338,14 +338,14 @@ mod native;
 /// surrender does not restore operating-system drivers.
 #[derive(Default)]
 pub struct InteractiveUpdater {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     native: native::Interactive,
 }
 
 impl InteractiveUpdater {
     /// Construct an interactive updater whose finalized host records are
     /// readable by the authenticated desktop user.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[must_use]
     pub fn with_receipt_owner(
         receipt_owner: Option<gulikit_platform::journal::ReceiptOwner>,
@@ -366,7 +366,7 @@ impl InteractiveUpdater {
         cancelled: &mut dyn FnMut() -> bool,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Reply, String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             let reply = ReplyContext::for_request(&request);
             let value = self
@@ -377,7 +377,7 @@ impl InteractiveUpdater {
                 })?;
             reply.decode(value)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         execute(request, cancelled, progress)
     }
 }
@@ -602,47 +602,21 @@ pub fn execute_raw(
     cancelled: &mut dyn FnMut() -> bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<serde_json::Value, ApplicationError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
         native::execute(request, None, None, cancelled, progress)
     }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = progress;
-        match request {
-            Request::Devices => {
-                let discovery = gulikit_platform::linux_sysfs::discover()?;
-                Ok(devices_response(&discovery))
-            }
-            Request::Probe {
-                component: Component::Main,
-                confirm_ns39,
-                allow_missing_version_file: false,
-                mass_storage_override: false,
-                product_id: _,
-            } => {
-                if cancelled() {
-                    return Err("Cancelled before device inspection".into());
-                }
-                let (target, raw) = gulikit_platform::linux_sysfs::probe_main(confirm_ns39)?;
-                let version = gulikit_core::version::MainVersion::parse(&raw)
-                    .map_err(|error| error.to_string())?;
-                Ok(main_probe_response(&target, &raw, &version.to_string()))
-            }
-            _ => Err(
-                "Native device updates currently support macOS only; read-only discovery, Main version probe, and package inspection work on Linux"
-                    .into(),
-            ),
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (request, cancelled, progress);
-        Err("Native device access currently supports macOS only; package inspection works on this OS".into())
+        Err(
+            "Native device access is unavailable on this OS; package inspection works offline"
+                .into(),
+        )
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn devices_response(discovery: &Snapshot) -> serde_json::Value {
     serde_json::json!({
         "discovery": discovery,
@@ -650,7 +624,7 @@ fn devices_response(discovery: &Snapshot) -> serde_json::Value {
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn main_probe_response(target: &NativeCandidate, raw: &[u8], version: &str) -> serde_json::Value {
     serde_json::json!({
         "component": Component::Main,

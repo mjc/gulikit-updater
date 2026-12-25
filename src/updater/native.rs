@@ -1,11 +1,19 @@
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(super) use linux::{Interactive, execute};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub(super) use macos::{Interactive, execute};
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub(super) use windows::{Interactive, execute};
 
 use serde_json::Value;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn prepare_retained_verification<P, T>(
     retained: &mut Option<P>,
     component: gulikit_core::package::Component,
@@ -124,7 +132,7 @@ pub(super) fn record_path(path: &std::path::Path) -> Value {
     value
 }
 
-#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
 fn read_verification_receipt(
     attempt: &std::path::Path,
     expected: Option<&super::ReceiptIdentity>,
@@ -139,7 +147,7 @@ fn read_verification_receipt(
     Ok(prior)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn prepare_retained_port<P, T>(
     retained: &mut Option<P>,
     prepare: impl FnOnce(&mut P) -> Result<T, super::ApplicationError>,
@@ -155,7 +163,7 @@ fn prepare_retained_port<P, T>(
     Ok((port, prepared))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn inspect_retaining_port<P>(
     retained: &mut Option<P>,
     open: impl FnOnce() -> Result<P, super::ApplicationError>,
@@ -171,7 +179,7 @@ fn inspect_retaining_port<P>(
     Ok((retained.insert(port), raw))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn read_for_interactive_inspection<P>(
     mut port: P,
     read: impl FnOnce(&mut P) -> Result<Vec<u8>, String>,
@@ -188,7 +196,7 @@ fn read_for_interactive_inspection<P>(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn read_with_cleanup<P>(
     port: &mut P,
     read: impl FnOnce(&mut P) -> Result<Vec<u8>, String>,
@@ -200,7 +208,7 @@ fn read_with_cleanup<P>(
     (result, cleanup)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn read_version<P>(
     port: &mut P,
     read: impl FnOnce(&mut P) -> Result<Vec<u8>, String>,

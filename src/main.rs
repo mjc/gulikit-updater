@@ -539,10 +539,14 @@ fn collect_host_usb_observations()
     {
         gulikit_platform::linux_sysfs::discover_usb_observations()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        gulikit_platform::windows::discover_usb_observations()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Err(
-            "Read-only USB device identification currently supports macOS and Linux; use `gulikit-updater catalog` offline on this OS."
+            "Read-only USB device identification is unavailable on this OS; use `gulikit-updater catalog` offline."
                 .into(),
         )
     }

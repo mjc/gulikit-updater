@@ -193,7 +193,18 @@ impl UsbSource for NativeUsb {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+impl UsbSource for NativeUsb {
+    fn may_have_changed(&mut self) -> bool {
+        true
+    }
+
+    fn scan(&mut self) -> ScanOutcome {
+        identify(gulikit_platform::windows::discover_usb_observations())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 impl UsbSource for NativeUsb {
     fn may_have_changed(&mut self) -> bool {
         false
@@ -201,12 +212,12 @@ impl UsbSource for NativeUsb {
 
     fn scan(&mut self) -> ScanOutcome {
         ScanOutcome::Unavailable(
-            "USB identification supports macOS and Linux. Choose a product below.".into(),
+            "USB identification is unavailable on this OS. Choose a product below.".into(),
         )
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn identify(
     observations: Result<Vec<gulikit_core::identity::UsbDeviceObservation>, String>,
 ) -> ScanOutcome {

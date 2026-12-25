@@ -26,10 +26,10 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", test)),
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
     expect(
         dead_code,
-        reason = "Only native watchers (macOS/Linux) and tests currently emit passive USB detection events."
+        reason = "Only native watchers (macOS/Linux/Windows) and tests emit passive USB detection events."
     )
 )]
 pub(super) enum DetectionEvent {
@@ -50,9 +50,9 @@ struct AutoDetector {
     events: Option<Receiver<DetectionEvent>>,
     allowed: Arc<AtomicBool>,
     force_rescan: Arc<AtomicBool>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -62,9 +62,9 @@ impl AutoDetector {
             events: None,
             allowed: Arc::new(AtomicBool::new(false)),
             force_rescan: Arc::new(AtomicBool::new(false)),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             stop: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             handle: None,
         }
     }
@@ -75,14 +75,14 @@ impl AutoDetector {
             events: Some(events),
             allowed: Arc::new(AtomicBool::new(true)),
             force_rescan: Arc::new(AtomicBool::new(false)),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             stop: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             handle: None,
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn spawn_native() -> Self {
         let (sender, receiver) = std::sync::mpsc::channel();
         let allowed = Arc::new(AtomicBool::new(true));
@@ -98,6 +98,8 @@ impl AutoDetector {
                 watch_macos_usb(&sender, &thread_allowed, &thread_rescan, &thread_stop);
                 #[cfg(target_os = "linux")]
                 watch_linux_usb(&sender, &thread_allowed, &thread_rescan, &thread_stop);
+                #[cfg(target_os = "windows")]
+                watch_windows_usb(&sender, &thread_allowed, &thread_rescan, &thread_stop);
             })
             .ok();
         Self {
@@ -122,7 +124,7 @@ impl AutoDetector {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 impl Drop for AutoDetector {
     fn drop(&mut self) {
         let (lock, signal) = &*self.stop;
@@ -136,7 +138,7 @@ impl Drop for AutoDetector {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 fn apply_auto_detect_snapshot(
     snapshot: gulikit_platform::discovery::AutoDetectSnapshot,
     sender: &Sender<DetectionEvent>,
@@ -185,7 +187,7 @@ fn apply_auto_detect_snapshot(
     true
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn wait_stop(stop: &(std::sync::Mutex<bool>, std::sync::Condvar), delay: Duration) -> bool {
     let (lock, signal) = stop;
     let guard = lock
@@ -276,6 +278,49 @@ fn watch_linux_usb(
                 mounting_retries = 0;
             }
             if let Ok(snapshot) = gulikit_platform::linux_sysfs::discover()
+                && !apply_auto_detect_snapshot(
+                    snapshot.auto_detect(),
+                    sender,
+                    &mut mounting_retries,
+                    &mut last_sent,
+                )
+            {
+                return;
+            }
+        } else {
+            was_allowed = false;
+        }
+        let delay = if mounting_retries > 0 {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(500)
+        };
+        if wait_stop(stop, delay) {
+            return;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn watch_windows_usb(
+    sender: &Sender<DetectionEvent>,
+    allowed: &AtomicBool,
+    force_rescan: &AtomicBool,
+    stop: &(std::sync::Mutex<bool>, std::sync::Condvar),
+) {
+    let mut mounting_retries = 0_u8;
+    let mut last_sent: Option<DetectionEvent> = None;
+    let mut was_allowed = false;
+
+    loop {
+        if allowed.load(Ordering::Acquire) {
+            let rescan = force_rescan.swap(false, Ordering::AcqRel);
+            if !was_allowed || rescan {
+                was_allowed = true;
+                last_sent = None;
+                mounting_retries = 0;
+            }
+            if let Ok(snapshot) = gulikit_platform::windows::discover()
                 && !apply_auto_detect_snapshot(
                     snapshot.auto_detect(),
                     sender,
@@ -1025,13 +1070,13 @@ pub fn create_mode(
     demo: bool,
 ) -> Result<(AppWindow, slint::Timer), slint::PlatformError> {
     let (archive, archive_events) = ArchiveBrowser::spawn(cache_directory(), !demo);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let auto_detect = if demo {
         AutoDetector::disabled()
     } else {
         AutoDetector::spawn_native()
     };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let auto_detect = AutoDetector::disabled();
     create_mode_inner(
         requests,

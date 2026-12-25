@@ -36,7 +36,7 @@ impl Host {
     /// for building the desktop frontend on mobile platforms.
     #[must_use]
     pub const fn supports_native_updates(self) -> bool {
-        matches!(self, Self::MacOs)
+        matches!(self, Self::MacOs | Self::Linux | Self::Windows)
     }
 }
 
@@ -46,14 +46,10 @@ mod tests {
 
     #[test]
     fn desktop_and_mobile_support_require_an_implemented_adapter() {
-        assert!(Host::MacOs.supports_native_updates());
-        for host in [
-            Host::Windows,
-            Host::Linux,
-            Host::Ios,
-            Host::Android,
-            Host::Other,
-        ] {
+        for host in [Host::MacOs, Host::Linux, Host::Windows] {
+            assert!(host.supports_native_updates(), "{host:?}");
+        }
+        for host in [Host::Ios, Host::Android, Host::Other] {
             assert!(!host.supports_native_updates(), "{host:?}");
         }
     }
