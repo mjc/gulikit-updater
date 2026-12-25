@@ -232,6 +232,17 @@ pub struct ComponentSpec {
 }
 
 impl ComponentSpec {
+    /// Return `true` when a Bluetooth slot flashes over mass-storage transport
+    /// instead of Vendor SCSI BOT (`8087:1024`).
+    #[must_use]
+    pub const fn uses_mass_storage_override(&self, slot: crate::package::Component) -> bool {
+        match (self.transport, slot) {
+            (UpdateTransport::MassStorageVolume, crate::package::Component::Bluetooth) => true,
+            (UpdateTransport::MassStorageVolume, crate::package::Component::Main)
+            | (UpdateTransport::VendorScsiBot | UpdateTransport::VendorUsbControl, _) => false,
+        }
+    }
+
     /// Return `true` when a missing `GULI.TXT` version file is permitted for this component.
     #[must_use]
     pub const fn allows_missing_version_file(&self) -> bool {
@@ -442,6 +453,7 @@ pub struct UsbEvidencePattern {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CatalogEntry {
     pub id: &'static str,
+    pub archive_slug: &'static str,
     pub display_name: &'static str,
     pub model_code: Option<&'static str>,
     pub family: &'static str,
@@ -667,6 +679,19 @@ impl DeviceCatalog {
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&'static CatalogEntry> {
         self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    /// Look up one catalog entry by its firmware archive namespace slug.
+    #[must_use]
+    pub fn get_by_archive_slug(&self, slug: &str) -> Option<&'static CatalogEntry> {
+        self.entries.iter().find(|entry| entry.archive_slug == slug)
+    }
+
+    /// Look up one catalog entry by either its catalog ID or its firmware archive slug.
+    #[must_use]
+    pub fn resolve_id_or_slug(&self, id_or_slug: &str) -> Option<&'static CatalogEntry> {
+        self.get(id_or_slug)
+            .or_else(|| self.get_by_archive_slug(id_or_slug))
     }
 
     /// Iterate over catalog entries in `category`.
@@ -1873,6 +1898,7 @@ const NS35_USB_EVIDENCE: [UsbEvidencePattern; 2] = [NS35_NORMAL_PATTERN, NS35_BO
 static CATALOG: [CatalogEntry; 22] = [
     CatalogEntry {
         id: "ns39",
+        archive_slug: "kk3-max",
         display_name: "GuliKit KK3 Max (NS39)",
         model_code: Some("NS39"),
         family: "kk3",
@@ -1924,6 +1950,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "ns38",
+        archive_slug: "kk3-pro",
         display_name: "GuliKit KK3 Pro (NS38)",
         model_code: Some("NS38"),
         family: "kk3",
@@ -1975,6 +2002,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "ns37",
+        archive_slug: "kk3-ns37",
         display_name: "GuliKit KK3 (NS37)",
         model_code: Some("NS37"),
         family: "kk3",
@@ -2006,6 +2034,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "ns09t",
+        archive_slug: "kk2t",
         display_name: "GuliKit KK2T (NS09T)",
         model_code: Some("NS09T"),
         family: "kk2t",
@@ -2057,6 +2086,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "kingkong-2",
+        archive_slug: "kingkong2",
         display_name: "GuliKit KingKong 2 (NS08)",
         model_code: Some("NS08"),
         family: "kingkong-2",
@@ -2110,6 +2140,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "kingkong-2-pro",
+        archive_slug: "kingkong2-pro",
         display_name: "GuliKit KingKong 2 Pro (NS09)",
         model_code: Some("NS09"),
         family: "kingkong-2",
@@ -2161,6 +2192,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "zen-pro",
+        archive_slug: "zen-pro",
         display_name: "GuliKit Zen Pro (NS09)",
         model_code: Some("NS09"),
         family: "kingkong-2",
@@ -2212,6 +2244,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "kingkong-original",
+        archive_slug: "kingkong",
         display_name: "GuliKit Original KingKong (NS08)",
         model_code: Some("NS08"),
         family: "kingkong-original",
@@ -2242,6 +2275,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "kingkong-pro-original",
+        archive_slug: "kingkong-pro",
         display_name: "GuliKit Original KingKong Pro (NS09)",
         model_code: Some("NS09"),
         family: "kingkong-original",
@@ -2270,6 +2304,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "ns68",
+        archive_slug: "tt-pro",
         display_name: "GuliKit TT Pro (NS68)",
         model_code: Some("NS68"),
         family: "tt",
@@ -2321,6 +2356,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "ns69",
+        archive_slug: "tt-max",
         display_name: "GuliKit TT Max (NS69)",
         model_code: Some("NS69"),
         family: "tt",
@@ -2372,6 +2408,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "es",
+        archive_slug: "es",
         display_name: "GuliKit ES",
         model_code: None,
         family: "es",
@@ -2400,6 +2437,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "es-pro",
+        archive_slug: "es-pro",
         display_name: "GuliKit ES Pro",
         model_code: None,
         family: "es",
@@ -2428,6 +2466,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "es-max",
+        archive_slug: "es-max",
         display_name: "GuliKit ES Max",
         model_code: None,
         family: "es",
@@ -2456,6 +2495,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "ns18",
+        archive_slug: "elves",
         display_name: "GuliKit Elves (NS18)",
         model_code: Some("NS18"),
         family: "elves",
@@ -2484,6 +2524,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "ns19",
+        archive_slug: "elves-pro",
         display_name: "GuliKit Elves Pro (NS19)",
         model_code: Some("NS19"),
         family: "elves",
@@ -2512,6 +2553,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "ns58",
+        archive_slug: "elves-2",
         display_name: "GuliKit Elves 2 (NS58)",
         model_code: Some("NS58"),
         family: "elves-2",
@@ -2540,6 +2582,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "ns59",
+        archive_slug: "elves-2-pro",
         display_name: "GuliKit Elves 2 Pro (NS59)",
         model_code: Some("NS59"),
         family: "elves-2",
@@ -2591,6 +2634,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "ns36",
+        archive_slug: "goku-2",
         display_name: "GuliKit Goku 2 (NS36)",
         model_code: Some("NS36"),
         family: "adapter",
@@ -2619,6 +2663,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "pc05",
+        archive_slug: "hyperlink-2-pc05",
         display_name: "GuliKit Hyperlink 2 (PC05)",
         model_code: Some("PC05"),
         family: "adapter",
@@ -2649,6 +2694,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "kk3-hyperlink-adapter",
+        archive_slug: "kk3-hyperlink-adapter",
         display_name: "GuliKit KK3 Hyperlink Adapter",
         model_code: None,
         family: "adapter",
@@ -2677,6 +2723,7 @@ static CATALOG: [CatalogEntry; 22] = [
     },
     CatalogEntry {
         id: "ns35",
+        archive_slug: "switch-2-dock-ns35",
         display_name: "GuliKit Switch 2 Dock (NS35)",
         model_code: Some("NS35"),
         family: "dock",

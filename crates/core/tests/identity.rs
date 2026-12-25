@@ -98,6 +98,35 @@ fn catalog_covers_all_22_products_and_marks_only_ns39_supported_for_flashing() {
 }
 
 #[test]
+fn archive_slugs_are_unique_non_empty_and_round_trip() {
+    let catalog = DeviceCatalog::shared();
+    let mut unique_slugs = BTreeSet::new();
+    for entry in catalog.entries() {
+        assert!(
+            !entry.archive_slug.is_empty(),
+            "{} has an empty archive_slug",
+            entry.id
+        );
+        assert!(
+            unique_slugs.insert(entry.archive_slug),
+            "duplicate archive_slug {}",
+            entry.archive_slug
+        );
+        assert_eq!(
+            catalog.get_by_archive_slug(entry.archive_slug),
+            Some(entry),
+            "{} did not round-trip via get_by_archive_slug",
+            entry.id
+        );
+        assert_eq!(catalog.resolve_id_or_slug(entry.id), Some(entry));
+        assert_eq!(catalog.resolve_id_or_slug(entry.archive_slug), Some(entry));
+    }
+    assert_eq!(unique_slugs.len(), 22);
+    assert_eq!(catalog.get_by_archive_slug("nonexistent"), None);
+    assert_eq!(catalog.resolve_id_or_slug("nonexistent"), None);
+}
+
+#[test]
 fn already_connected_runtime_device_distinguishes_specific_product_string_from_generic_shared_ids()
 {
     let mut specific = obs(10, 1, SHARED_RUNTIME_ZHIXU_USB);
@@ -929,6 +958,18 @@ fn component_specs_encode_verified_transport_readback_post_flash_and_calibration
         assert_eq!(
             spec.allows_missing_version_file(),
             expected.allows_missing,
+            "{} {}",
+            expected.id,
+            expected.component
+        );
+        let slot = match expected.component {
+            ComponentKind::Bluetooth => gulikit_core::package::Component::Bluetooth,
+            ComponentKind::Main | ComponentKind::Other(_) => gulikit_core::package::Component::Main,
+        };
+        assert_eq!(
+            spec.uses_mass_storage_override(slot),
+            expected.transport == UpdateTransport::MassStorageVolume
+                && slot == gulikit_core::package::Component::Bluetooth,
             "{} {}",
             expected.id,
             expected.component

@@ -241,7 +241,7 @@ impl ArchiveBrowser {
 
     fn rebuild_records(&mut self) {
         let previous = self.selected_path.clone();
-        let slug = product_slug(self.product);
+        let slug = self.product.archive_slug;
         self.records = self.snapshot.as_ref().map_or_else(Vec::new, |snapshot| {
             snapshot
                 .index()
@@ -487,36 +487,8 @@ fn archive_worker(
     }
 }
 
-/// Product namespace used by the published firmware archive.
-fn product_slug(product: Product) -> &'static str {
-    match product.id {
-        "ns39" => "kk3-max",
-        "ns38" => "kk3-pro",
-        "ns37" => "kk3-ns37",
-        "ns09t" => "kk2t",
-        "kingkong-2" => "kingkong2",
-        "kingkong-2-pro" => "kingkong2-pro",
-        "kingkong-original" => "kingkong",
-        "kingkong-pro-original" => "kingkong-pro",
-        "ns68" => "tt-pro",
-        "ns69" => "tt-max",
-        "ns18" => "elves",
-        "ns19" => "elves-pro",
-        "ns58" => "elves-2",
-        "ns59" => "elves-2-pro",
-        "ns36" => "goku-2",
-        "pc05" => "hyperlink-2-pc05",
-        "ns35" => "switch-2-dock-ns35",
-        // The remaining catalog IDs match their archive namespace.
-        id => id,
-    }
-}
-
 pub(crate) fn product_by_archive_slug(slug: &str) -> Option<Product> {
-    gulikit_core::identity::DeviceCatalog::shared()
-        .entries()
-        .iter()
-        .find(|product| product_slug(product) == slug)
+    gulikit_core::identity::DeviceCatalog::shared().get_by_archive_slug(slug)
 }
 
 fn release_label(record: &ReleaseRecord) -> String {

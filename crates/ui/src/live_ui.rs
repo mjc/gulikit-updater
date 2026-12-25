@@ -97,9 +97,21 @@ impl AutoDetector {
                 #[cfg(target_os = "macos")]
                 watch_macos_usb(&sender, &thread_allowed, &thread_rescan, &thread_stop);
                 #[cfg(target_os = "linux")]
-                watch_linux_usb(&sender, &thread_allowed, &thread_rescan, &thread_stop);
+                watch_polling_usb(
+                    gulikit_platform::linux_sysfs::discover,
+                    &sender,
+                    &thread_allowed,
+                    &thread_rescan,
+                    &thread_stop,
+                );
                 #[cfg(target_os = "windows")]
-                watch_windows_usb(&sender, &thread_allowed, &thread_rescan, &thread_stop);
+                watch_polling_usb(
+                    gulikit_platform::windows::discover,
+                    &sender,
+                    &thread_allowed,
+                    &thread_rescan,
+                    &thread_stop,
+                );
             })
             .ok();
         Self {
@@ -258,8 +270,9 @@ fn watch_macos_usb(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn watch_linux_usb(
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn watch_polling_usb(
+    discover: impl Fn() -> Result<gulikit_platform::discovery::Snapshot, String>,
     sender: &Sender<DetectionEvent>,
     allowed: &AtomicBool,
     force_rescan: &AtomicBool,
@@ -277,50 +290,7 @@ fn watch_linux_usb(
                 last_sent = None;
                 mounting_retries = 0;
             }
-            if let Ok(snapshot) = gulikit_platform::linux_sysfs::discover()
-                && !apply_auto_detect_snapshot(
-                    snapshot.auto_detect(),
-                    sender,
-                    &mut mounting_retries,
-                    &mut last_sent,
-                )
-            {
-                return;
-            }
-        } else {
-            was_allowed = false;
-        }
-        let delay = if mounting_retries > 0 {
-            Duration::from_millis(250)
-        } else {
-            Duration::from_millis(500)
-        };
-        if wait_stop(stop, delay) {
-            return;
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn watch_windows_usb(
-    sender: &Sender<DetectionEvent>,
-    allowed: &AtomicBool,
-    force_rescan: &AtomicBool,
-    stop: &(std::sync::Mutex<bool>, std::sync::Condvar),
-) {
-    let mut mounting_retries = 0_u8;
-    let mut last_sent: Option<DetectionEvent> = None;
-    let mut was_allowed = false;
-
-    loop {
-        if allowed.load(Ordering::Acquire) {
-            let rescan = force_rescan.swap(false, Ordering::AcqRel);
-            if !was_allowed || rescan {
-                was_allowed = true;
-                last_sent = None;
-                mounting_retries = 0;
-            }
-            if let Ok(snapshot) = gulikit_platform::windows::discover()
+            if let Ok(snapshot) = discover()
                 && !apply_auto_detect_snapshot(
                     snapshot.auto_detect(),
                     sender,
@@ -764,6 +734,19 @@ fn act(
     }
 }
 
+/// Mutate driver state without touching the auto-detect gate, then re-present.
+fn update_and_present(
+    ui: &slint::Weak<AppWindow>,
+    driver: &Rc<RefCell<Driver>>,
+    action: impl FnOnce(&mut Driver),
+) {
+    let mut driver = driver.borrow_mut();
+    action(&mut driver);
+    if let Some(ui) = ui.upgrade() {
+        present(&ui, &mut driver);
+    }
+}
+
 /// Run `action`, then refresh both the updater and the product list.
 fn browse(
     ui: &slint::Weak<AppWindow>,
@@ -866,11 +849,9 @@ fn bind_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
     {
         let (weak, driver) = (ui.as_weak(), driver.clone());
         ui.on_set_allow_downgrade(move |allow| {
-            let mut driver = driver.borrow_mut();
-            driver.app.set_allow_downgrade(allow);
-            if let Some(ui) = weak.upgrade() {
-                present(&ui, &mut driver);
-            }
+            update_and_present(&weak, &driver, |driver| {
+                driver.app.set_allow_downgrade(allow);
+            });
         });
     }
     {
@@ -902,20 +883,15 @@ fn bind_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>, demo: bool) {
     {
         let (weak, driver) = (ui.as_weak(), driver.clone());
         ui.on_select_component(move |bluetooth| {
-            act(&weak, &driver, |app| {
-                let component = if bluetooth {
-                    Component::Bluetooth
-                } else {
-                    Component::Main
-                };
-                app.select_component(component)
-            });
-            let mut driver = driver.borrow_mut();
             let selected_component = if bluetooth {
                 Component::Bluetooth
             } else {
                 Component::Main
             };
+            act(&weak, &driver, |app| {
+                app.select_component(selected_component)
+            });
+            let mut driver = driver.borrow_mut();
             if driver.app.view().component == selected_component {
                 if driver.archive.set_component(selected_component) {
                     driver.auto_selected_key = None;
@@ -945,44 +921,40 @@ fn bind_archive_actions(ui: &AppWindow, driver: &Rc<RefCell<Driver>>) {
     {
         let (weak, driver) = (ui.as_weak(), driver.clone());
         ui.on_archive_refresh(move || {
-            let mut driver = driver.borrow_mut();
-            driver.archive.refresh();
-            if let Some(ui) = weak.upgrade() {
-                present(&ui, &mut driver);
-            }
+            update_and_present(&weak, &driver, |driver| {
+                driver.archive.refresh();
+            });
         });
     }
     {
         let (weak, driver) = (ui.as_weak(), driver.clone());
         ui.on_archive_select(move |label| {
-            let mut driver = driver.borrow_mut();
-            if driver.app.view().can_choose_package && driver.archive.select_label(label.as_str()) {
-                driver.app.clear_selected_package();
-                driver.auto_selected_key = driver
-                    .archive
-                    .selected_record()
-                    .map(|record| (driver.app.view().component, record.path().to_owned()));
-                driver.archive.download();
-            }
-            if let Some(ui) = weak.upgrade() {
-                present(&ui, &mut driver);
-            }
+            update_and_present(&weak, &driver, |driver| {
+                if driver.app.view().can_choose_package
+                    && driver.archive.select_label(label.as_str())
+                {
+                    driver.app.clear_selected_package();
+                    driver.auto_selected_key = driver
+                        .archive
+                        .selected_record()
+                        .map(|record| (driver.app.view().component, record.path().to_owned()));
+                    driver.archive.download();
+                }
+            });
         });
     }
     {
         let (weak, driver) = (ui.as_weak(), driver.clone());
         ui.on_archive_download(move || {
-            let mut driver = driver.borrow_mut();
-            if driver.app.view().can_choose_package
-                && !driver.archive.is_busy()
-                && driver.archive.selected_record().is_some()
-            {
-                driver.app.clear_selected_package();
-                driver.archive.download();
-            }
-            if let Some(ui) = weak.upgrade() {
-                present(&ui, &mut driver);
-            }
+            update_and_present(&weak, &driver, |driver| {
+                if driver.app.view().can_choose_package
+                    && !driver.archive.is_busy()
+                    && driver.archive.selected_record().is_some()
+                {
+                    driver.app.clear_selected_package();
+                    driver.archive.download();
+                }
+            });
         });
     }
 }

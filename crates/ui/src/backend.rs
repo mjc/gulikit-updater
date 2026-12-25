@@ -161,6 +161,23 @@ pub fn inspect_selected_package(path: &Path, component: Component) -> Result<Eve
     inspect_selected_package_for_product(path, products::kk3_max(), component)
 }
 
+fn inspect_product_package(
+    path: &Path,
+    product: Product,
+    component: Component,
+) -> Result<VerifiedPackage, gulikit_platform::InspectError> {
+    if product == products::kk3_max() {
+        gulikit_platform::inspect_package(path, Model::Kk3Max, component)
+    } else {
+        gulikit_platform::inspect_untested_local_package(
+            path,
+            product.id,
+            product.model_code,
+            component,
+        )
+    }
+}
+
 /// Inspect a selected local firmware package for any catalog product.
 ///
 /// For KK3 Max (`ns39`), enforces the reviewed catalog checks unchanged.
@@ -175,17 +192,7 @@ pub fn inspect_selected_package_for_product(
     product: Product,
     component: Component,
 ) -> Result<Event, String> {
-    let package = if product == products::kk3_max() {
-        gulikit_platform::inspect_package(path, Model::Kk3Max, component)
-    } else {
-        gulikit_platform::inspect_untested_local_package(
-            path,
-            product.id,
-            product.model_code,
-            component,
-        )
-    }
-    .map_err(|e| e.to_string())?;
+    let package = inspect_product_package(path, product, component).map_err(|e| e.to_string())?;
     Ok(Event::Package {
         path: path.to_owned(),
         info: package.info().clone(),
@@ -256,19 +263,18 @@ fn resolve_transport(
         )
     })?;
     match spec.transport {
-        gulikit_core::identity::UpdateTransport::VendorUsbControl => {
-            if !NATIVE_UPDATE_SUPPORTED {
-                return Err(NATIVE_UPDATE_UNAVAILABLE.into());
-            }
-            Ok((spec, false, false))
+        gulikit_core::identity::UpdateTransport::VendorUsbControl if !NATIVE_UPDATE_SUPPORTED => {
+            return Err(NATIVE_UPDATE_UNAVAILABLE.into());
         }
-        gulikit_core::identity::UpdateTransport::MassStorageVolume => Ok((
-            spec,
-            spec.allows_missing_version_file(),
-            component == Component::Bluetooth,
-        )),
-        gulikit_core::identity::UpdateTransport::VendorScsiBot => Ok((spec, false, false)),
+        gulikit_core::identity::UpdateTransport::VendorUsbControl
+        | gulikit_core::identity::UpdateTransport::MassStorageVolume
+        | gulikit_core::identity::UpdateTransport::VendorScsiBot => {}
     }
+    Ok((
+        spec,
+        spec.allows_missing_version_file(),
+        spec.uses_mass_storage_override(component),
+    ))
 }
 
 fn run_native(
@@ -376,17 +382,10 @@ fn prepare_selected_update(
     }
     let package = if let Some(archive_selection) = selection.expected.archive_selection.as_ref() {
         gulikit_platform::inspect_archive_package(&selection.path, archive_selection)
-    } else if selection.product == products::kk3_max() {
-        gulikit_platform::inspect_package(
-            &selection.path,
-            Model::Kk3Max,
-            selection.expected.component,
-        )
     } else {
-        gulikit_platform::inspect_untested_local_package(
+        inspect_product_package(
             &selection.path,
-            selection.product.id,
-            selection.product.model_code,
+            selection.product,
             selection.expected.component,
         )
     }

@@ -1598,29 +1598,6 @@ fn validate_kk_elves_header(
     check_words(&w)
 }
 
-fn canonical_product_id(product_id: &str) -> &str {
-    match product_id {
-        "kk3-max" => "ns39",
-        "kk3-pro" => "ns38",
-        "kk3-ns37" => "ns37",
-        "kk2t" => "ns09t",
-        "kingkong2" => "kingkong-2",
-        "kingkong2-pro" => "kingkong-2-pro",
-        "kingkong" => "kingkong-original",
-        "kingkong-pro" => "kingkong-pro-original",
-        "tt-pro" => "ns68",
-        "tt-max" => "ns69",
-        "elves" => "ns18",
-        "elves-pro" => "ns19",
-        "elves-2" => "ns58",
-        "elves-2-pro" => "ns59",
-        "goku-2" => "ns36",
-        "hyperlink-2-pc05" => "pc05",
-        "switch-2-dock-ns35" => "ns35",
-        other => other,
-    }
-}
-
 /// Validate static structural invariants for a product's raw `.bin` firmware payload.
 ///
 /// Accepts either a catalog product ID (e.g. `"ns36"`, `"ns39"`) or an archive slug
@@ -1635,7 +1612,10 @@ pub fn validate_binary_structure(
     component: Component,
     payload: &[u8],
 ) -> Result<(), PackageError> {
-    match canonical_product_id(product_id) {
+    let canonical_id = crate::identity::DeviceCatalog::shared()
+        .resolve_id_or_slug(product_id)
+        .map_or(product_id, |entry| entry.id);
+    match canonical_id {
         "ns35" => validate_ns35_structure(payload),
         "ns36" => validate_ns36_structure(payload),
         "pc05" => validate_pc05_structure(payload),

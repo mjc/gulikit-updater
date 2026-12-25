@@ -1,9 +1,12 @@
 //! Bridge from measured archive records to the bounded package parsers.
 
 use gulikit_archive::{AuthorizedArchive, FirmwareMemberKind, ReleaseRecord};
-use gulikit_core::package::{
-    ArchiveParserKind, ArchiveSelection, ArchiveSelectionData, Component, PackageInfo,
-    VerifiedPackage,
+use gulikit_core::{
+    identity::DeviceCatalog,
+    package::{
+        ArchiveParserKind, ArchiveSelection, ArchiveSelectionData, Component, PackageInfo,
+        VerifiedPackage,
+    },
 };
 
 /// Result of inspecting a downloaded archive record.
@@ -28,60 +31,60 @@ pub fn selection_for_record(
         gulikit_archive::Component::Base => Component::Main,
         gulikit_archive::Component::Bluetooth => Component::Bluetooth,
     };
-    let (product_id, parser, bt_signature, payload_size, payload_sha256) = match metadata
-        .member_kind
-    {
-        FirmwareMemberKind::Kk3 => {
-            if metadata.product != "kk3-max" {
-                return Ok(None);
+    let (product_id, parser, bt_signature, payload_size, payload_sha256) =
+        match metadata.member_kind {
+            FirmwareMemberKind::Kk3 => {
+                if metadata.product != "kk3-max" {
+                    return Ok(None);
+                }
+                let parser = match component {
+                    Component::Main => ArchiveParserKind::MainBinV1,
+                    Component::Bluetooth => ArchiveParserKind::BluetoothPeV1,
+                };
+                let Some(payload) = record.payload() else {
+                    return Err("archive record has no measured payload metadata".into());
+                };
+                (None, parser, None, payload.size, payload.sha256.clone())
             }
-            let parser = match component {
-                Component::Main => ArchiveParserKind::MainBinV1,
-                Component::Bluetooth => ArchiveParserKind::BluetoothPeV1,
-            };
-            let Some(payload) = record.payload() else {
-                return Err("archive record has no measured payload metadata".into());
-            };
-            (None, parser, None, payload.size, payload.sha256.clone())
-        }
-        FirmwareMemberKind::RawBinary => {
-            let Some(payload) = record.payload() else {
-                return Err("archive record has no measured payload metadata".into());
-            };
-            (
-                Some(metadata.product.clone()),
-                ArchiveParserKind::RawBinV1,
-                None,
-                payload.size,
-                payload.sha256.clone(),
-            )
-        }
-        FirmwareMemberKind::OpaqueUpdaterExe => {
-            if component != Component::Bluetooth {
-                return Ok(None);
+            FirmwareMemberKind::RawBinary => {
+                let Some(payload) = record.payload() else {
+                    return Err("archive record has no measured payload metadata".into());
+                };
+                (
+                    Some(metadata.product.clone()),
+                    ArchiveParserKind::RawBinV1,
+                    None,
+                    payload.size,
+                    payload.sha256.clone(),
+                )
             }
-            let Some(product) = crate::archive::product_by_archive_slug(&metadata.product) else {
-                return Ok(None);
-            };
-            let Some(spec) = product
-                .components
-                .iter()
-                .find(|spec| spec.component == gulikit_core::profile::ComponentKind::Bluetooth)
-            else {
-                return Ok(None);
-            };
-            let Some(sig) = spec.bt_signature else {
-                return Ok(None);
-            };
-            (
-                Some(metadata.product.clone()),
-                ArchiveParserKind::BluetoothPeAutoV1,
-                Some(sig),
-                0,
-                String::new(),
-            )
-        }
-    };
+            FirmwareMemberKind::OpaqueUpdaterExe => {
+                if component != Component::Bluetooth {
+                    return Ok(None);
+                }
+                let Some(product) = DeviceCatalog::shared().get_by_archive_slug(&metadata.product)
+                else {
+                    return Ok(None);
+                };
+                let Some(spec) = product
+                    .components
+                    .iter()
+                    .find(|spec| spec.component == gulikit_core::profile::ComponentKind::Bluetooth)
+                else {
+                    return Ok(None);
+                };
+                let Some(sig) = spec.bt_signature else {
+                    return Ok(None);
+                };
+                (
+                    Some(metadata.product.clone()),
+                    ArchiveParserKind::BluetoothPeAutoV1,
+                    Some(sig),
+                    0,
+                    String::new(),
+                )
+            }
+        };
     ArchiveSelection::try_from(ArchiveSelectionData {
         archive_revision: revision.to_owned(),
         path: record.path().to_owned(),

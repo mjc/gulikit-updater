@@ -188,18 +188,23 @@ const fn component_slot(kind: &ComponentKind) -> Component {
     }
 }
 
-fn resolve_product(product_id: &str, component: Component) -> Result<ResolvedProduct, AppError> {
-    let entry = DeviceCatalog::shared()
+fn find_catalog_entry(product_id: &str) -> Option<&'static CatalogEntry> {
+    DeviceCatalog::shared()
         .entries()
         .iter()
         .find(|entry| entry.id.eq_ignore_ascii_case(product_id))
-        .ok_or_else(|| {
-            AppError::new(
-                "unknown_product",
-                2,
-                format!("Unknown catalog product '{product_id}'."),
-            )
-        })?;
+}
+
+fn unknown_product_error(product_id: &str) -> AppError {
+    AppError::new(
+        "unknown_product",
+        2,
+        format!("Unknown catalog product '{product_id}'."),
+    )
+}
+
+fn resolve_product(product_id: &str, component: Component) -> Result<ResolvedProduct, AppError> {
+    let entry = find_catalog_entry(product_id).ok_or_else(|| unknown_product_error(product_id))?;
     let spec = entry
         .components
         .iter()
@@ -214,8 +219,7 @@ fn resolve_product(product_id: &str, component: Component) -> Result<ResolvedPro
                 ),
             )
         })?;
-    let mass_storage_override =
-        component == Component::Bluetooth && spec.transport == UpdateTransport::MassStorageVolume;
+    let mass_storage_override = spec.uses_mass_storage_override(component);
     let allow_missing_version_file = spec.allows_missing_version_file();
     let hardware_verified = entry.flash_support.is_supported();
     Ok(ResolvedProduct {
@@ -441,21 +445,8 @@ fn write_catalog(
 ) -> io::Result<ExitCode> {
     let catalog = DeviceCatalog::shared();
     let entries: Vec<&CatalogEntry> = if let Some(product_id) = product {
-        let Some(entry) = catalog
-            .entries()
-            .iter()
-            .find(|entry| entry.id.eq_ignore_ascii_case(product_id))
-        else {
-            let message = format!("Unknown catalog product '{product_id}'.");
-            if json {
-                write_json(
-                    err,
-                    serde_json::json!({"error": {"kind": "unknown_product", "message": message}}),
-                )?;
-            } else {
-                writeln!(err, "{message}")?;
-            }
-            return Ok(ExitCode::from(2));
+        let Some(entry) = find_catalog_entry(product_id) else {
+            return write_error_only(&unknown_product_error(product_id), json, err);
         };
         vec![entry]
     } else {
@@ -515,17 +506,7 @@ fn run_identify(json: bool, out: &mut impl Write, err: &mut impl Write) -> io::R
             write_identification_report(&report, json, out)?;
             Ok(ExitCode::SUCCESS)
         }
-        Err(message) => {
-            if json {
-                write_json(
-                    err,
-                    serde_json::json!({"error": {"kind": "device_refused", "message": message}}),
-                )?;
-            } else {
-                writeln!(err, "{message}")?;
-            }
-            Ok(ExitCode::from(5))
-        }
+        Err(message) => write_error_only(&AppError::new("device_refused", 5, message), json, err),
     }
 }
 
@@ -901,30 +882,20 @@ fn run_verify_command(
         if let Ok(prior) = gulikit_updater::updater::PriorAttempt::parse(&bytes) {
             let receipt_product = prior.record["package"]["product_id"].as_str();
             match receipt_product {
-                None => {
-                    return Ok(Err(AppError::new(
-                        "confirmation_required",
-                        2,
-                        "Verifying an NS39 (KK3 Max) attempt receipt requires --confirm-ns39."
-                            .into(),
-                    )));
-                }
-                Some(id) if id.eq_ignore_ascii_case("ns39") => {
-                    return Ok(Err(AppError::new(
-                        "confirmation_required",
-                        2,
-                        "Verifying an NS39 (KK3 Max) attempt receipt requires --confirm-ns39."
-                            .into(),
-                    )));
-                }
-                Some(id) => {
+                Some(id) if !id.eq_ignore_ascii_case("ns39") => {
                     if !json {
-                        let name = DeviceCatalog::shared()
-                            .get(id)
-                            .map_or(id, |entry| entry.display_name);
+                        let name = find_catalog_entry(id).map_or(id, |entry| entry.display_name);
                         writeln!(err, "{}", untested_warning_for_name(name, id))?;
                     }
                     untested_id = Some(id.to_owned());
+                }
+                _ => {
+                    return Ok(Err(AppError::new(
+                        "confirmation_required",
+                        2,
+                        "Verifying an NS39 (KK3 Max) attempt receipt requires --confirm-ns39."
+                            .into(),
+                    )));
                 }
             }
         }
