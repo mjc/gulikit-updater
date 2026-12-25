@@ -7,16 +7,22 @@
 //! contract used by the NS39 Bluetooth update mode (`8087:1024`).
 
 use crate::discovery::{
-    Disk, NativeCandidate, Snapshot, StorageIdentity, UsbIdentity, fnv1a_64, has_conflicting_model,
-    is_bluetooth_storage_profile, is_guli_disk_storage_profile, is_gulikit_update_volume_label,
+    Disk, GuliTxtErrorKind, NativeCandidate, Snapshot, StorageIdentity, UsbIdentity, fnv1a_64,
+    has_conflicting_model, is_bluetooth_storage_profile, is_guli_disk_storage_profile,
+    is_gulikit_update_volume_label,
 };
 use gulikit_core::{
     identity::UsbDeviceObservation,
+    ns35::Ns35IoErrorKind,
     package::Component,
     profile::UsbId,
     scsi::{Sense, SenseError, decode_sense},
 };
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 const USB_CLASS_MASS_STORAGE: u8 = 0x08;
 const USB_SUBCLASS_SCSI_TRANSPARENT: u8 = 0x06;
@@ -602,6 +608,452 @@ pub fn validate_scsi_completion(
     }
 }
 
+/// Windows `ERROR_FILE_NOT_FOUND`.
+pub const WIN32_ERROR_FILE_NOT_FOUND: u32 = 2;
+/// Windows `ERROR_PATH_NOT_FOUND`.
+pub const WIN32_ERROR_PATH_NOT_FOUND: u32 = 3;
+/// Windows `ERROR_ACCESS_DENIED`.
+pub const WIN32_ERROR_ACCESS_DENIED: u32 = 5;
+/// Windows `ERROR_NOT_READY`.
+pub const WIN32_ERROR_NOT_READY: u32 = 21;
+/// Windows `ERROR_GEN_FAILURE`.
+pub const WIN32_ERROR_GEN_FAILURE: u32 = 31;
+/// Windows `ERROR_DEV_NOT_EXIST`.
+pub const WIN32_ERROR_DEV_NOT_EXIST: u32 = 55;
+/// Windows `ERROR_SEM_TIMEOUT`.
+pub const WIN32_ERROR_SEM_TIMEOUT: u32 = 121;
+/// Windows `ERROR_PIPE_NOT_CONNECTED`.
+pub const WIN32_ERROR_PIPE_NOT_CONNECTED: u32 = 233;
+/// Windows `WAIT_TIMEOUT`.
+pub const WIN32_WAIT_TIMEOUT: u32 = 258;
+/// Windows `ERROR_NO_SUCH_DEVICE`.
+pub const WIN32_ERROR_NO_SUCH_DEVICE: u32 = 433;
+/// Windows `ERROR_OPERATION_ABORTED`.
+pub const WIN32_ERROR_OPERATION_ABORTED: u32 = 995;
+/// Windows `ERROR_DEVICE_NOT_CONNECTED`.
+pub const WIN32_ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+/// Windows `ERROR_TIMEOUT`.
+pub const WIN32_ERROR_TIMEOUT: u32 = 1460;
+/// `USBD_STATUS_STALL_PID` if forwarded as a raw status code.
+pub const USBD_STATUS_STALL_PID: u32 = 0xC000_0004;
+
+/// JSON-serialized mounted volume record emitted by the native Windows bridge.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BridgeVolume {
+    pub mount_point: String,
+    #[serde(default)]
+    pub fs_type: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub writable: bool,
+}
+
+/// JSON-serialized storage device record emitted by the native Windows bridge.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BridgeStorageDevice {
+    pub device_name: String,
+    #[serde(default)]
+    pub device_path: Option<String>,
+    #[serde(default)]
+    pub vendor: Option<String>,
+    #[serde(default)]
+    pub product: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
+    pub has_disk_node: bool,
+    pub read_only: bool,
+    #[serde(default)]
+    pub volumes: Vec<BridgeVolume>,
+}
+
+/// JSON-serialized USB interface class tuple emitted by the native Windows bridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BridgeUsbInterface {
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+}
+
+/// JSON-serialized USB `PnP` device observation emitted by the native Windows bridge.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BridgeDeviceObservation {
+    pub instance_id: String,
+    #[serde(default)]
+    pub location_path: Option<String>,
+    #[serde(default)]
+    pub session_token: Option<String>,
+    #[serde(default)]
+    pub manufacturer: Option<String>,
+    #[serde(default)]
+    pub product: Option<String>,
+    pub configured: bool,
+    #[serde(default)]
+    pub interfaces: Vec<BridgeUsbInterface>,
+    #[serde(default)]
+    pub storage_devices: Vec<BridgeStorageDevice>,
+    #[serde(default)]
+    pub incomplete_reasons: Vec<String>,
+}
+
+/// Read-only discovery record for a Switch 2 Dock (`NS35`) matching `343C:0000`
+/// or `1F29:0000` on Windows.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct WindowsNs35Candidate {
+    pub instance_id: String,
+    #[serde(default)]
+    pub location_path: Option<String>,
+    #[serde(default)]
+    pub session_token: Option<String>,
+    pub vendor: u16,
+    pub product: u16,
+    #[serde(default)]
+    pub product_string: Option<String>,
+}
+
+impl WindowsNs35Candidate {
+    /// Stable ancestor ID derived from the USB topology location path or instance ID.
+    #[must_use]
+    pub fn ancestor_id(&self) -> u64 {
+        let key = self
+            .location_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&self.instance_id);
+        session_ancestor_id(key)
+    }
+
+    /// Session-scoped generation ID combining topology location and arrival token.
+    #[must_use]
+    pub fn generation_id(&self) -> u64 {
+        let key = self
+            .location_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&self.instance_id);
+        match self
+            .session_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(token) => session_generation_id(key, token),
+            None => self.ancestor_id(),
+        }
+    }
+
+    /// Convert this NS35 discovery record into a [`NativeCandidate`] for UI and
+    /// receipt compatibility without marking it as mass-storage or Bluetooth.
+    #[must_use]
+    pub fn to_native_candidate(&self) -> NativeCandidate {
+        NativeCandidate {
+            ancestor: self.ancestor_id(),
+            generation: self.generation_id(),
+            main_volume_candidate: false,
+            bluetooth_transport_candidate: false,
+            observed_profile: true,
+            conflicting_model: false,
+            usb: Some(UsbIdentity {
+                vendor: self.vendor,
+                product: self.product,
+            }),
+            storage_identities: Vec::new(),
+            disks: Vec::new(),
+            mount: None,
+        }
+    }
+}
+
+/// Complete JSON enumeration payload returned by `gu_win_enumerate_json`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BridgeEnumeration {
+    #[serde(default)]
+    pub observations: Vec<BridgeDeviceObservation>,
+    #[serde(default)]
+    pub ns35_candidates: Vec<WindowsNs35Candidate>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+impl BridgeEnumeration {
+    /// Convert raw bridge observations into [`WindowsDeviceObservation`] records.
+    #[must_use]
+    pub fn to_device_observations(&self) -> Vec<WindowsDeviceObservation> {
+        self.observations
+            .iter()
+            .map(|obs| WindowsDeviceObservation {
+                instance_id: obs.instance_id.clone(),
+                location_path: obs.location_path.clone(),
+                session_token: obs.session_token.clone(),
+                manufacturer: obs.manufacturer.clone(),
+                product: obs.product.clone(),
+                configured: obs.configured,
+                interfaces: obs
+                    .interfaces
+                    .iter()
+                    .map(|iface| WindowsUsbInterface {
+                        class: iface.class,
+                        subclass: iface.subclass,
+                        protocol: iface.protocol,
+                    })
+                    .collect(),
+                storage_devices: obs
+                    .storage_devices
+                    .iter()
+                    .map(|storage| WindowsStorageDevice {
+                        device_name: storage.device_name.clone(),
+                        vendor: storage.vendor.clone(),
+                        product: storage.product.clone(),
+                        revision: storage.revision.clone(),
+                        has_disk_node: storage.has_disk_node,
+                        read_only: storage.read_only,
+                        volumes: storage
+                            .volumes
+                            .iter()
+                            .map(|vol| WindowsLogicalVolume {
+                                mount_point: PathBuf::from(&vol.mount_point),
+                                fs_type: vol.fs_type.clone(),
+                                label: vol.label.clone(),
+                                writable: vol.writable,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                incomplete_reasons: obs.incomplete_reasons.clone(),
+            })
+            .collect()
+    }
+
+    /// Build a shared [`Snapshot`], preserving any top-level enumeration errors
+    /// inside [`Snapshot::incomplete`].
+    #[must_use]
+    pub fn to_snapshot(&self) -> Snapshot {
+        let mut snapshot = build_snapshot(&self.to_device_observations());
+        snapshot.incomplete.extend(self.errors.iter().cloned());
+        snapshot
+    }
+
+    /// Convert configured top-level bridge observations into shared
+    /// [`UsbDeviceObservation`] records.
+    #[must_use]
+    pub fn to_usb_observations(&self) -> Vec<UsbDeviceObservation> {
+        to_usb_observations(&self.to_device_observations())
+    }
+
+    /// Look up the concrete Win32 device path (preferring the stable
+    /// `GUID_DEVINTERFACE_DISK` path over `\\.\PhysicalDriveN`) for a selected
+    /// Bluetooth SCSI candidate.
+    #[must_use]
+    pub fn find_scsi_device_path(&self, target: &NativeCandidate) -> Option<String> {
+        for obs in &self.observations {
+            let Some(location_path) = obs
+                .location_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let Some(session_token) = obs
+                .session_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            if session_ancestor_id(location_path) != target.ancestor
+                || session_generation_id(location_path, session_token) != target.generation
+            {
+                continue;
+            }
+            for storage in &obs.storage_devices {
+                let identity = StorageIdentity {
+                    entry: 0,
+                    vendor: clean_optional(storage.vendor.as_deref()),
+                    product: clean_optional(storage.product.as_deref()),
+                    revision: clean_optional(storage.revision.as_deref()),
+                };
+                if is_bluetooth_storage_profile(&identity) {
+                    return clean_optional(storage.device_path.as_deref())
+                        .or_else(|| clean_optional(Some(&storage.device_name)));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Parse the JSON payload produced by `gu_win_enumerate_json`.
+///
+/// # Errors
+///
+/// Returns an error if the UTF-8 payload is invalid JSON or violates the bridge schema.
+pub fn parse_bridge_enumeration(bytes: &[u8]) -> Result<BridgeEnumeration, String> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| format!("Invalid Windows native enumeration payload: {error}"))
+}
+
+/// Classify a Win32 error code from a `WinUSB` EP0 control transfer into an
+/// [`Ns35IoErrorKind`].
+///
+/// `WinUSB` does not expose a dedicated Win32 stall code; `ERROR_SEM_TIMEOUT`,
+/// `WAIT_TIMEOUT`, and `ERROR_TIMEOUT` map to [`Ns35IoErrorKind::Timeout`],
+/// disconnect/hardware-absence errors (including `ERROR_GEN_FAILURE`) map to
+/// [`Ns35IoErrorKind::Disconnected`], and `USBD_STATUS_STALL_PID` or
+/// `ERROR_PIPE_NOT_CONNECTED` map to [`Ns35IoErrorKind::Stall`].
+#[must_use]
+pub const fn classify_win32_ns35_error(code: u32) -> Ns35IoErrorKind {
+    match code {
+        WIN32_ERROR_SEM_TIMEOUT | WIN32_WAIT_TIMEOUT | WIN32_ERROR_TIMEOUT => {
+            Ns35IoErrorKind::Timeout
+        }
+        WIN32_ERROR_DEVICE_NOT_CONNECTED
+        | WIN32_ERROR_GEN_FAILURE
+        | WIN32_ERROR_NO_SUCH_DEVICE
+        | WIN32_ERROR_DEV_NOT_EXIST
+        | WIN32_ERROR_NOT_READY
+        | WIN32_ERROR_FILE_NOT_FOUND
+        | WIN32_ERROR_OPERATION_ABORTED => Ns35IoErrorKind::Disconnected,
+        USBD_STATUS_STALL_PID | WIN32_ERROR_PIPE_NOT_CONNECTED => Ns35IoErrorKind::Stall,
+        _ => Ns35IoErrorKind::Other,
+    }
+}
+
+/// Return `true` when `raw_os_error` indicates the Bluetooth device detached
+/// during the final `0xF0` write before returning status.
+#[must_use]
+pub const fn is_win32_disconnect_error(code: u32) -> bool {
+    matches!(
+        classify_win32_ns35_error(code),
+        Ns35IoErrorKind::Disconnected
+    )
+}
+
+/// Actionable Windows guidance when the Switch 2 Dock (`NS35`) lacks `WinUSB`.
+#[must_use]
+pub const fn ns35_winusb_missing_guidance() -> &'static str {
+    "Switch 2 Dock (NS35, 343C:0000 / 1F29:0000) lacks a Microsoft OS descriptor, so Windows \
+requires the WinUSB driver to be bound to the device (for example via Zadig) before updating."
+}
+
+/// Classify a `GULI.TXT` read failure on a Windows mass-storage volume.
+#[must_use]
+pub fn classify_win32_guli_txt_error(
+    error_kind: Option<ErrorKind>,
+    raw_os_error: Option<i32>,
+    volume_root_intact: bool,
+) -> GuliTxtErrorKind {
+    let missing_code = matches!(
+        raw_os_error,
+        Some(code)
+            if code == i32::try_from(WIN32_ERROR_FILE_NOT_FOUND).unwrap_or(2)
+                || code == i32::try_from(WIN32_ERROR_PATH_NOT_FOUND).unwrap_or(3)
+    );
+    if volume_root_intact && (error_kind == Some(ErrorKind::NotFound) || missing_code) {
+        GuliTxtErrorKind::MissingGuliTxt
+    } else {
+        GuliTxtErrorKind::CorruptGuliTxt
+    }
+}
+
+/// Check whether `member` is a safe strict KK3 Main `.bin` basename on Windows.
+#[must_use]
+pub fn safe_windows_main_member(member: &str) -> bool {
+    let version = member
+        .strip_prefix("NS39_KK3_MAX_V")
+        .or_else(|| member.strip_prefix("GuliKit_NS39_V"))
+        .and_then(|name| name.strip_suffix(".bin"));
+    let Some((major, minor)) = version.and_then(|version| version.split_once('.')) else {
+        return false;
+    };
+    !major.is_empty()
+        && !minor.is_empty()
+        && major.bytes().all(|byte| byte.is_ascii_digit())
+        && minor.bytes().all(|byte| byte.is_ascii_digit())
+        && member.len() <= 128
+}
+
+/// Extract a safe Windows `.bin` basename for an untested mass-storage update.
+///
+/// Rejects path traversal, backslashes, alternate data streams (`:`), forbidden
+/// Windows filename characters, trailing spaces/dots, hidden dotfiles, control
+/// characters, reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`9`,
+/// `LPT1`-`9`), and non-`.bin` extensions.
+#[must_use]
+pub fn safe_windows_untested_bin_basename(member: &str) -> Option<&str> {
+    if member.starts_with(['/', '\\']) || member.contains('\\') {
+        return None;
+    }
+    if member
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    let base = member.rsplit('/').next()?;
+    if base.is_empty()
+        || base.len() > 128
+        || base.starts_with('.')
+        || base.ends_with(['.', ' '])
+        || base
+            .bytes()
+            .any(|byte| byte < 0x20 || byte == 0x7f || b"<>:\"/\\|?*".contains(&byte))
+    {
+        return None;
+    }
+    let stem = base.split('.').next().unwrap_or(base);
+    if is_windows_reserved_device_name(stem) {
+        return None;
+    }
+    if base.len() > 4
+        && Path::new(base)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+    {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+}
+
+fn normalize_windows_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let stripped = text
+        .strip_prefix(r"\\?\")
+        .or_else(|| text.strip_prefix("//?/"))
+        .unwrap_or(&text);
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Return `true` when `path` equals `volume_root` or resides beneath it
+/// (case-insensitive Windows drive/UNC check, tolerating `\\?\` prefixes).
+#[must_use]
+pub fn is_same_or_child_windows_root(path: &Path, volume_root: &Path) -> bool {
+    let norm_root = normalize_windows_path(volume_root);
+    let root = norm_root.trim_end_matches('\\');
+    if root.is_empty() {
+        return false;
+    }
+    let norm_path = normalize_windows_path(path);
+    let candidate = norm_path.trim_end_matches('\\');
+    if candidate == root {
+        return true;
+    }
+    candidate
+        .strip_prefix(root)
+        .is_some_and(|rest| rest.starts_with('\\'))
+}
+
 /// Windows permission and access guidance for `GuliKit` NS39 update modes.
 #[must_use]
 pub const fn permission_guidance(component: Component) -> &'static str {
@@ -1111,6 +1563,279 @@ mod tests {
                 assert_eq!(flash_support, FlashSupport::Unsupported);
             }
             other => panic!("expected Single Exact pc05, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bridge_enumeration_decodes_main_bluetooth_ns35_and_errors() {
+        let payload = serde_json::json!({
+            "observations": [
+                {
+                    "instance_id": "USB\\VID_34D3&PID_1100\\5&1A2B3C4D&0&3",
+                    "location_path": "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(3)",
+                    "session_token": "devinst:00000001:arrival:01db000000000001",
+                    "manufacturer": "GuliKit",
+                    "product": "NS39 Controller",
+                    "configured": true,
+                    "interfaces": [{"class": 8, "subclass": 6, "protocol": 80}],
+                    "storage_devices": [{
+                        "device_name": "\\\\.\\PhysicalDrive2",
+                        "device_path": "\\\\?\\usbstor#disk&ven_guli&prod_disk#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}",
+                        "vendor": "GULI",
+                        "product": "Disk",
+                        "revision": "1.00",
+                        "has_disk_node": true,
+                        "read_only": false,
+                        "volumes": [{
+                            "mount_point": "E:\\",
+                            "fs_type": "FAT",
+                            "label": "GuliKit",
+                            "writable": true
+                        }]
+                    }],
+                    "incomplete_reasons": []
+                },
+                {
+                    "instance_id": "USB\\VID_8087&PID_1024\\6&9F8E7D6C&0&4",
+                    "location_path": "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(4)",
+                    "session_token": "devinst:00000002:arrival:01db000000000002",
+                    "manufacturer": "Actions",
+                    "product": "Gamepad Updater",
+                    "configured": true,
+                    "interfaces": [{"class": 8, "subclass": 6, "protocol": 80}],
+                    "storage_devices": [{
+                        "device_name": "\\\\.\\PhysicalDrive3",
+                        "device_path": "\\\\?\\usbstor#disk&ven_gamepad&prod_updater#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}",
+                        "vendor": "Gamepad",
+                        "product": "Updater",
+                        "revision": "1.00",
+                        "has_disk_node": false,
+                        "read_only": false,
+                        "volumes": []
+                    }],
+                    "incomplete_reasons": []
+                }
+            ],
+            "ns35_candidates": [{
+                "instance_id": "USB\\VID_343C&PID_0000\\7&1122&0&1",
+                "location_path": "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(1)",
+                "session_token": "devinst:00000003:arrival:01db000000000003",
+                "vendor": 0x343c,
+                "product": 0x0000,
+                "product_string": "USB Type-C Digital AV Adapter"
+            }],
+            "errors": ["Transient PnP warning"]
+        });
+
+        let parsed = parse_bridge_enumeration(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(parsed.observations.len(), 2);
+        assert_eq!(parsed.ns35_candidates.len(), 1);
+        assert_eq!(parsed.to_usb_observations().len(), 2);
+
+        let snapshot = parsed.to_snapshot();
+        assert_eq!(snapshot.candidates.len(), 2);
+        assert_eq!(snapshot.incomplete, vec!["Transient PnP warning"]);
+
+        let bt = snapshot
+            .candidates
+            .iter()
+            .find(|c| c.bluetooth_transport_candidate)
+            .unwrap();
+        assert_eq!(
+            parsed.find_scsi_device_path(bt).as_deref(),
+            Some(
+                r"\\?\usbstor#disk&ven_gamepad&prod_updater#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}"
+            )
+        );
+        let main = snapshot
+            .candidates
+            .iter()
+            .find(|c| c.main_volume_candidate)
+            .unwrap();
+        assert_eq!(parsed.find_scsi_device_path(main), None);
+
+        let ns35_native = parsed.ns35_candidates[0].to_native_candidate();
+        assert_eq!(
+            ns35_native.usb,
+            Some(UsbIdentity {
+                vendor: 0x343c,
+                product: 0x0000,
+            })
+        );
+        assert!(!ns35_native.main_volume_candidate);
+        assert!(!ns35_native.bluetooth_transport_candidate);
+        assert_eq!(ns35_native.disks, [] as [Disk; 0]);
+        assert!(ns35_native.mount.is_none());
+
+        assert!(parse_bridge_enumeration(b"not json").is_err());
+    }
+
+    #[test]
+    fn win32_ns35_and_guli_txt_error_classifiers_map_expected_kinds() {
+        for code in [
+            WIN32_ERROR_SEM_TIMEOUT,
+            WIN32_WAIT_TIMEOUT,
+            WIN32_ERROR_TIMEOUT,
+        ] {
+            assert_eq!(classify_win32_ns35_error(code), Ns35IoErrorKind::Timeout);
+        }
+        for code in [
+            WIN32_ERROR_DEVICE_NOT_CONNECTED,
+            WIN32_ERROR_GEN_FAILURE,
+            WIN32_ERROR_NO_SUCH_DEVICE,
+            WIN32_ERROR_DEV_NOT_EXIST,
+            WIN32_ERROR_NOT_READY,
+            WIN32_ERROR_FILE_NOT_FOUND,
+            WIN32_ERROR_OPERATION_ABORTED,
+        ] {
+            assert_eq!(
+                classify_win32_ns35_error(code),
+                Ns35IoErrorKind::Disconnected
+            );
+            assert!(is_win32_disconnect_error(code));
+        }
+        for code in [USBD_STATUS_STALL_PID, WIN32_ERROR_PIPE_NOT_CONNECTED] {
+            assert_eq!(classify_win32_ns35_error(code), Ns35IoErrorKind::Stall);
+        }
+        for code in [0, WIN32_ERROR_ACCESS_DENIED, 87, 9999] {
+            assert_eq!(classify_win32_ns35_error(code), Ns35IoErrorKind::Other);
+            assert!(!is_win32_disconnect_error(code));
+        }
+
+        assert!(ns35_winusb_missing_guidance().contains("Zadig"));
+        assert!(ns35_winusb_missing_guidance().contains("WinUSB"));
+
+        assert_eq!(
+            classify_win32_guli_txt_error(Some(ErrorKind::NotFound), Some(2), true),
+            GuliTxtErrorKind::MissingGuliTxt
+        );
+        assert_eq!(
+            classify_win32_guli_txt_error(None, Some(3), true),
+            GuliTxtErrorKind::MissingGuliTxt
+        );
+        assert_eq!(
+            classify_win32_guli_txt_error(Some(ErrorKind::NotFound), Some(2), false),
+            GuliTxtErrorKind::CorruptGuliTxt
+        );
+        assert_eq!(
+            classify_win32_guli_txt_error(Some(ErrorKind::PermissionDenied), Some(5), true),
+            GuliTxtErrorKind::CorruptGuliTxt
+        );
+    }
+
+    #[test]
+    fn windows_safe_bin_filename_helpers_enforce_dos_and_path_rules() {
+        assert!(safe_windows_main_member("NS39_KK3_MAX_V5.9.bin"));
+        assert!(safe_windows_main_member("GuliKit_NS39_V3.1.bin"));
+        assert!(!safe_windows_main_member("../NS39_KK3_MAX_V5.9.bin"));
+        assert!(!safe_windows_main_member("GULI.TXT"));
+
+        assert_eq!(
+            safe_windows_untested_bin_basename("NS38_KK3_PRO_V5.8.bin"),
+            Some("NS38_KK3_PRO_V5.8.bin")
+        );
+        assert_eq!(
+            safe_windows_untested_bin_basename("nested/PC05_V2.0.BIN"),
+            Some("PC05_V2.0.BIN")
+        );
+        for unsafe_name in [
+            "../escape.bin",
+            "/abs.bin",
+            r"dir\file.bin",
+            "file.bin:stream",
+            "bad<name>.bin",
+            "bad|name.bin",
+            "bad?name.bin",
+            "CON.bin",
+            "nul.bin",
+            "COM1.bin",
+            "lpt9.bin",
+            "trailing.bin ",
+            "trailing.bin.",
+            ".hidden.bin",
+            "updater.exe",
+            ".bin",
+            "",
+        ] {
+            assert_eq!(
+                safe_windows_untested_bin_basename(unsafe_name),
+                None,
+                "accepted unsafe Windows name {unsafe_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_volume_root_exclusion_handles_verbatim_prefix_and_case() {
+        let root = Path::new(r"E:\");
+        assert!(is_same_or_child_windows_root(Path::new(r"e:\"), root));
+        assert!(is_same_or_child_windows_root(
+            Path::new(r"e:\attempt.jsonl"),
+            root
+        ));
+        assert!(is_same_or_child_windows_root(
+            Path::new(r"\\?\E:\logs\attempt.jsonl"),
+            root
+        ));
+        assert!(!is_same_or_child_windows_root(
+            Path::new(r"F:\attempt.jsonl"),
+            root
+        ));
+        assert!(!is_same_or_child_windows_root(
+            Path::new(r"\\?\E2:\attempt.jsonl"),
+            root
+        ));
+    }
+
+    #[test]
+    fn scsi_completion_validates_f0_empty_in_and_descriptor_sense() {
+        let f0 = build_bluetooth_scsi_command(0xf0, &[0x5a; 512]).unwrap();
+        assert_eq!(
+            validate_scsi_completion(
+                &f0,
+                &WindowsScsiCompletion {
+                    scsi_status: 0,
+                    data_in: &[],
+                    sense_bytes: &[],
+                }
+            )
+            .unwrap(),
+            Vec::<u8>::new()
+        );
+        assert!(
+            validate_scsi_completion(
+                &f0,
+                &WindowsScsiCompletion {
+                    scsi_status: 0,
+                    data_in: &[0],
+                    sense_bytes: &[],
+                }
+            )
+            .is_err()
+        );
+
+        let f2 = build_bluetooth_scsi_command(0xf2, &[]).unwrap();
+        let desc_sense = [0x72, 0x05, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00];
+        match validate_scsi_completion(
+            &f2,
+            &WindowsScsiCompletion {
+                scsi_status: 0x02,
+                data_in: &[],
+                sense_bytes: &desc_sense,
+            },
+        )
+        .unwrap_err()
+        {
+            ScsiCompletionError::NonZeroStatus {
+                scsi_status: 0x02,
+                sense: Ok(sense),
+            } => {
+                assert_eq!(sense.format, SenseFormat::Descriptor);
+                assert_eq!(sense.key, 0x05);
+                assert_eq!(sense.asc, 0x24);
+                assert_eq!(sense.ascq, 0x00);
+            }
+            other => panic!("unexpected descriptor sense result: {other:?}"),
         }
     }
 }
