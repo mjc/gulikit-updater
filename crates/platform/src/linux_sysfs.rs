@@ -3,12 +3,14 @@
 //! This read-only adapter builds the same [`Snapshot`] consumed by macOS so
 //! passive detection and candidate selection follow identical core rules.
 
+pub use crate::discovery::timeout_to_ms;
 use crate::discovery::{
-    Disk, NativeCandidate, Snapshot, StorageIdentity, UsbIdentity, fnv1a_64, has_conflicting_model,
-    is_bluetooth_storage_profile, is_guli_disk_storage_profile, is_gulikit_update_volume_label,
+    Disk, NativeCandidate, Snapshot, StorageIdentity, USB_CLASS_MASS_STORAGE,
+    USB_PROTOCOL_BULK_ONLY_TRANSPORT, USB_SUBCLASS_SCSI_TRANSPARENT, UsbIdentity, fnv1a_64,
+    has_conflicting_model, is_bluetooth_storage_profile, is_guli_disk_storage_profile,
+    is_gulikit_update_volume_label, ns35_native_candidate,
 };
 use gulikit_core::{
-    device::Discovery,
     identity::UsbDeviceObservation,
     ns35::{NS35_BOOTLOADER_VID_PID, NS35_NORMAL_VID_PID, Ns35IoErrorKind},
     package::Component,
@@ -29,10 +31,6 @@ pub const DEFAULT_USB_SYSFS_ROOT: &str = "/sys/bus/usb/devices";
 
 /// Default Linux mount table file.
 pub const DEFAULT_PROC_MOUNTS: &str = "/proc/mounts";
-
-const USB_CLASS_MASS_STORAGE: u8 = 0x08;
-const USB_SUBCLASS_SCSI_TRANSPARENT: u8 = 0x06;
-const USB_PROTOCOL_BULK_ONLY_TRANSPORT: u8 = 0x50;
 
 /// One parsed entry from Linux `/proc/mounts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -392,21 +390,7 @@ impl LinuxNs35Candidate {
     /// receipt compatibility without marking it as a mass-storage or Bluetooth target.
     #[must_use]
     pub fn to_native_candidate(&self) -> NativeCandidate {
-        NativeCandidate {
-            ancestor: self.entry_id,
-            generation: self.entry_id,
-            main_volume_candidate: false,
-            bluetooth_transport_candidate: false,
-            observed_profile: true,
-            conflicting_model: false,
-            usb: Some(UsbIdentity {
-                vendor: self.vendor,
-                product: self.product,
-            }),
-            storage_identities: Vec::new(),
-            disks: Vec::new(),
-            mount: None,
-        }
+        ns35_native_candidate(self.entry_id, self.vendor, self.product)
     }
 }
 
@@ -685,17 +669,7 @@ pub fn validate_transport_snapshot(
     target: &NativeCandidate,
     component: Component,
 ) -> Result<(), String> {
-    let selected = Discovery::select_from(
-        snapshot.candidates.iter().map(NativeCandidate::core),
-        !snapshot.incomplete.is_empty(),
-        true,
-        component,
-    )
-    .map_err(|error| error.to_string())?;
-    if selected.ancestor != target.ancestor || selected.generation != target.generation {
-        return Err("Transport attachment changed".into());
-    }
-    Ok(())
+    snapshot.validate_transport(target, component)
 }
 
 /// Build a [`CompletionObservation`] by comparing `snapshot` against `target`.
@@ -967,14 +941,6 @@ impl UsbDevFsCtrlTransfer {
             data,
         })
     }
-}
-
-/// Convert a [`Duration`] to a strictly positive millisecond timeout for Linux ioctls.
-#[must_use]
-pub fn timeout_to_ms(timeout: Duration) -> u32 {
-    u32::try_from(timeout.as_millis())
-        .unwrap_or(u32::MAX)
-        .max(1)
 }
 
 #[cfg(target_os = "linux")]

@@ -11,6 +11,10 @@ pub use crate::windows_discovery::WindowsNs35Candidate;
 
 use crate::{
     acquisition::AcquisitionError,
+    discovery::{
+        BluetoothWriteGate, c_error_string as error_string, finish_guli_txt_read,
+        reopen_ns35_after_restart, require_bluetooth_profile, timeout_to_ms,
+    },
     windows_discovery::{
         BLUETOOTH_BLOCK_LEN, BLUETOOTH_RESPONSE_LEN, BridgeEnumeration, ScsiCompletionError,
         ScsiDirection, WindowsScsiCompletion, build_bluetooth_scsi_command,
@@ -23,10 +27,9 @@ use gulikit_core::{
     ns35::{Ns35IoError, Ns35IoErrorKind, Ns35Port},
     package::Component,
     update::{
-        BluetoothPort, CompletionDecision, CompletionObservation, DestinationCreationError,
-        MainPort, SubmissionCompletion, SubmissionError,
+        BluetoothPort, CompletionObservation, DestinationCreationError, MainPort,
+        SubmissionCompletion, SubmissionError,
     },
-    version::{BT_SIGNATURE, BT_SIGNATURE_NS09T, BT_SIGNATURE_NS37, BluetoothVersion},
 };
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -41,7 +44,6 @@ use std::{
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const ATTEMPT_SIZE_LIMIT: u64 = 16 * 1024 * 1024;
 const MAX_GULI_TXT_BYTES: u64 = 4096;
-const MAX_TRANSIENT_INCOMPLETE_POLLS: u8 = 16;
 
 unsafe extern "C" {
     fn gu_win_enumerate_json() -> *mut c_char;
@@ -93,21 +95,6 @@ unsafe extern "C" {
         win32_error: *mut u32,
     ) -> i32;
     fn gu_win_ns35_close(handle: *mut c_void);
-}
-
-fn error_string(bytes: &[c_char]) -> String {
-    let raw: Vec<u8> = bytes
-        .iter()
-        .map(|byte| byte.to_ne_bytes()[0])
-        .take_while(|byte| *byte != 0)
-        .collect();
-    String::from_utf8_lossy(&raw).into_owned()
-}
-
-fn timeout_to_ms(timeout: Duration) -> u32 {
-    u32::try_from(timeout.as_millis())
-        .unwrap_or(u32::MAX)
-        .max(1)
 }
 
 fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
@@ -307,18 +294,6 @@ pub fn read_attempt(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn validate_transport(
-    snapshot: &Snapshot,
-    target: &NativeCandidate,
-    component: Component,
-) -> Result<(), String> {
-    let selected = snapshot.select(true, component)?;
-    if selected.ancestor != target.ancestor || selected.generation != target.generation {
-        return Err("Transport attachment changed".into());
-    }
-    Ok(())
-}
-
 /// Owns the updater-wide Windows process lock and selected USB attachment identity.
 pub struct Session {
     pub target: NativeCandidate,
@@ -398,10 +373,15 @@ impl Session {
     fn check_transport(&self) -> Result<(), String> {
         self.lock.check()?;
         let snapshot = discover()?;
-        validate_transport(&snapshot, &self.target, self.component)
+        snapshot.validate_transport(&self.target, self.component)
     }
 
-    fn completion_observation(&self) -> Result<(CompletionObservation, Vec<String>), String> {
+    fn completion_observation(&self) -> Result<CompletionObservation, String> {
+        self.main_completion_observation()
+            .map(|observed| observed.observation)
+    }
+
+    fn main_completion_observation(&self) -> Result<crate::completion::MainObservation, String> {
         self.lock.check()?;
         let snapshot = discover()?;
         let selected_present = snapshot
@@ -419,7 +399,10 @@ impl Session {
             usb_events: u64::from(!selected_present),
             usb_arrivals: 0,
         };
-        Ok((observation, snapshot.incomplete))
+        Ok(crate::completion::MainObservation {
+            observation,
+            incomplete: snapshot.incomplete,
+        })
     }
 
     /// Open a mass-storage [`MainSession`] bound to the selected drive root.
@@ -465,13 +448,7 @@ impl Session {
             return Err("Session selected a different component".into());
         }
         self.check()?;
-        if !self.target.storage_identities.iter().any(|identity| {
-            identity.vendor.as_deref() == Some("Gamepad")
-                && identity.product.as_deref() == Some("Updater")
-                && identity.revision.as_deref() == Some("1.00")
-        }) {
-            return Err("Bluetooth requires the observed Gamepad/Updater/1.00 update profile. Exit the current mode normally, then enter Gear/Set+A Bluetooth mode and rediscover.".into());
-        }
+        require_bluetooth_profile(&self.target.storage_identities)?;
         if self
             .target
             .disks
@@ -549,22 +526,17 @@ impl MainSession {
     pub fn read_version_classified(&mut self) -> Result<Vec<u8>, GuliTxtReadError> {
         self.check_session()
             .map_err(GuliTxtReadError::CorruptGuliTxt)?;
-        match self.read_guli_txt() {
-            Ok(raw) => {
-                self.check_session()
-                    .map_err(GuliTxtReadError::CorruptGuliTxt)?;
-                Ok(raw)
-            }
-            Err((error, kind, raw_os_error)) => {
-                let root_intact = self.check_session().is_ok();
-                match classify_win32_guli_txt_error(kind, raw_os_error, root_intact) {
-                    GuliTxtErrorKind::MissingGuliTxt => Err(GuliTxtReadError::MissingGuliTxt),
-                    GuliTxtErrorKind::CorruptGuliTxt => {
-                        Err(GuliTxtReadError::CorruptGuliTxt(error))
-                    }
-                }
-            }
-        }
+        let result = self.read_guli_txt();
+        finish_guli_txt_read(
+            result,
+            || self.check_session(),
+            |(error, kind, raw_os_error), root_intact| {
+                GuliTxtReadError::from_classified(
+                    classify_win32_guli_txt_error(kind, raw_os_error, root_intact),
+                    error,
+                )
+            },
+        )
     }
 
     fn read_guli_txt(&self) -> Result<Vec<u8>, (String, Option<std::io::ErrorKind>, Option<i32>)> {
@@ -625,11 +597,7 @@ impl MainPort for MainSession {
     }
 
     fn read_optional_version(&mut self) -> Result<Option<Vec<u8>>, String> {
-        match self.read_version_classified() {
-            Ok(raw) => Ok(Some(raw)),
-            Err(GuliTxtReadError::MissingGuliTxt) => Ok(None),
-            Err(GuliTxtReadError::CorruptGuliTxt(error)) => Err(error),
-        }
+        GuliTxtReadError::into_optional(self.read_version_classified())
     }
 
     fn check_session(&mut self) -> Result<(), String> {
@@ -694,97 +662,27 @@ impl MainPort for MainSession {
 
     fn wait_for_completion(&mut self, cancelled: &mut dyn FnMut() -> bool) -> Result<bool, String> {
         let start = Instant::now();
-        let mut transient_incomplete = 0_u8;
-        loop {
-            if cancelled() {
-                return Err(
-                    "Cancelled while awaiting Main completion after firmware submission".into(),
-                );
-            }
-            let (observation, incomplete) = self.session.completion_observation()?;
-            match observation.decision() {
-                CompletionDecision::ExpectedDetach => return Ok(true),
-                CompletionDecision::Pending => {
-                    transient_incomplete = 0;
+        crate::completion::wait_for_main_detach(
+            || {
+                if cancelled() {
+                    return Err(
+                        "Cancelled while awaiting Main completion after firmware submission".into(),
+                    );
                 }
-                CompletionDecision::Invalidated => {
-                    let transient = !observation.discovery_complete
-                        && !observation.other_candidate_present
-                        && transient_incomplete < MAX_TRANSIENT_INCOMPLETE_POLLS;
-                    if transient {
-                        transient_incomplete += 1;
-                    } else {
-                        return Err(format!(
-                            "Unexpected topology change or incomplete discovery while awaiting Main completion (selected_present={}, other_candidate={}, incomplete={incomplete:?})",
-                            observation.selected_present, observation.other_candidate_present
-                        ));
-                    }
+                self.session.main_completion_observation()
+            },
+            || {
+                if start.elapsed() >= Duration::from_secs(120) {
+                    return false;
                 }
-            }
-            if start.elapsed() >= Duration::from_secs(120) {
-                return self
-                    .session
-                    .completion_observation()?
-                    .0
-                    .at_deadline()
-                    .map_err(str::to_owned);
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
+                std::thread::sleep(Duration::from_millis(250));
+                true
+            },
+        )
     }
 
     fn finish(&mut self) -> Result<(), String> {
         self.close()
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum BluetoothWriteGate {
-    #[default]
-    Unqualified,
-    FreshInfo,
-    Prepared,
-}
-
-impl BluetoothWriteGate {
-    fn observe_f1(&mut self, raw: &[u8]) -> Result<(), String> {
-        self.begin_f1();
-        let known_signatures = [BT_SIGNATURE, BT_SIGNATURE_NS37, BT_SIGNATURE_NS09T];
-        if !known_signatures
-            .iter()
-            .any(|signature| BluetoothVersion::parse_with_signature(raw, signature).is_ok())
-        {
-            gulikit_core::version::bluetooth_info(raw)
-                .map_err(|error| format!("{error}; raw={raw:02x?}"))?;
-        }
-        *self = Self::FreshInfo;
-        Ok(())
-    }
-
-    fn begin_f1(&mut self) {
-        *self = Self::Unqualified;
-    }
-
-    fn unprepare(&mut self) {
-        match self {
-            Self::Unqualified | Self::FreshInfo => {}
-            Self::Prepared => *self = Self::FreshInfo,
-        }
-    }
-
-    fn is_prepared(self) -> bool {
-        self == Self::Prepared
-    }
-
-    fn prepare(&mut self, lun: Option<u8>, failed: bool) -> Result<(), String> {
-        self.unprepare();
-        if *self != Self::FreshInfo || lun != Some(0) || failed {
-            return Err(
-                "Bluetooth writing requires a fresh valid F1 in this qualified LUN0 session".into(),
-            );
-        }
-        *self = Self::Prepared;
-        Ok(())
     }
 }
 
@@ -1030,28 +928,17 @@ impl BluetoothPort for BluetoothSession {
 
     fn completion_detached(&mut self) -> Result<bool, String> {
         let started = Instant::now();
-        loop {
-            let (observation, _) = self.session.completion_observation()?;
-            match observation.decision() {
-                CompletionDecision::ExpectedDetach => return Ok(true),
-                CompletionDecision::Invalidated => {
-                    return Err(
-                        "Unexpected USB topology while observing the controller reboot".into(),
-                    );
+        crate::completion::wait_for_expected_reboot(
+            || self.session.completion_observation(),
+            || {
+                let remaining = Duration::from_secs(5).saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return false;
                 }
-                CompletionDecision::Pending => {}
-            }
-            let remaining = Duration::from_secs(5).saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return self
-                    .session
-                    .completion_observation()?
-                    .0
-                    .at_deadline()
-                    .map_err(str::to_owned);
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(50)));
-        }
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                true
+            },
+        )
     }
 
     fn finish(&mut self) -> Result<(), String> {
@@ -1229,43 +1116,7 @@ impl Ns35Port for WindowsNs35Port {
 
     fn reopen_after_restart(&mut self, timeout: Duration) -> Result<(), Ns35IoError> {
         self.close();
-        let deadline = Instant::now() + timeout;
-        loop {
-            let last_error = match discover_ns35() {
-                Ok(candidates) => match candidates.as_slice() {
-                    [candidate] => match Self::open(candidate) {
-                        Ok(port) => {
-                            *self = port;
-                            return Ok(());
-                        }
-                        Err(error) => Some(error),
-                    },
-                    [] => None,
-                    many => {
-                        return Err(Ns35IoError::new(
-                            Ns35IoErrorKind::Other,
-                            0,
-                            format!(
-                                "Found {} NS35 USB candidates after restart; keep only one Switch 2 Dock connected",
-                                many.len()
-                            ),
-                        ));
-                    }
-                },
-                Err(error) => Some(error),
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(Ns35IoError::new(
-                    Ns35IoErrorKind::Disconnected,
-                    0,
-                    last_error.unwrap_or_else(|| {
-                        "No NS35 device (343C:0000 or 1F29:0000) reappeared after restart"
-                            .to_owned()
-                    }),
-                ));
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(100)));
-        }
+        *self = reopen_ns35_after_restart(timeout, discover_ns35, Self::open)?;
+        Ok(())
     }
 }

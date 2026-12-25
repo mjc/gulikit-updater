@@ -110,7 +110,7 @@ impl Volume {
         if self.destination.is_some() {
             return Err("A destination is already open".into());
         }
-        if !safe_main_member(member) {
+        if !crate::discovery::is_safe_main_member(member) {
             return Err("Selected firmware member is not a safe KK3 Main BIN basename".into());
         }
         self.create_checked_basename(member)
@@ -129,7 +129,7 @@ impl Volume {
         if self.destination.is_some() {
             return Err("A destination is already open".into());
         }
-        let Some(basename) = safe_untested_bin_basename(member) else {
+        let Some(basename) = crate::discovery::safe_untested_bin_basename_common(member) else {
             return Err("Selected firmware member is not a safe .bin filename".into());
         };
         self.create_checked_basename(basename)
@@ -195,50 +195,6 @@ impl Volume {
             nix::unistd::close(root).map_err(|e| e.to_string())?;
         }
         Ok(())
-    }
-}
-
-fn safe_main_member(member: &str) -> bool {
-    let version = member
-        .strip_prefix("NS39_KK3_MAX_V")
-        .or_else(|| member.strip_prefix("GuliKit_NS39_V"))
-        .and_then(|name| name.strip_suffix(".bin"));
-    let Some((major, minor)) = version.and_then(|version| version.split_once('.')) else {
-        return false;
-    };
-    !major.is_empty()
-        && !minor.is_empty()
-        && major.bytes().all(|byte| byte.is_ascii_digit())
-        && minor.bytes().all(|byte| byte.is_ascii_digit())
-        && member.len() <= 128
-}
-
-fn safe_untested_bin_basename(member: &str) -> Option<&str> {
-    if member.starts_with(['/', '\\']) || member.contains('\\') {
-        return None;
-    }
-    if member
-        .split('/')
-        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-    {
-        return None;
-    }
-    let base = member.rsplit('/').next()?;
-    if base.is_empty()
-        || base.len() > 128
-        || base.starts_with('.')
-        || base.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
-    {
-        return None;
-    }
-    if base.len() > 4
-        && Path::new(base)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
-    {
-        Some(base)
-    } else {
-        None
     }
 }
 

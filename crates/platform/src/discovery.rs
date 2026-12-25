@@ -8,7 +8,32 @@ use gulikit_core::{
     package::Component,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+pub(crate) const USB_CLASS_MASS_STORAGE: u8 = 0x08;
+pub(crate) const USB_SUBCLASS_SCSI_TRANSPARENT: u8 = 0x06;
+pub(crate) const USB_PROTOCOL_BULK_ONLY_TRANSPORT: u8 = 0x50;
+
+/// Convert a [`Duration`] to a strictly positive millisecond timeout for native OS APIs.
+#[must_use]
+pub fn timeout_to_ms(timeout: Duration) -> u32 {
+    u32::try_from(timeout.as_millis())
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn c_error_string(bytes: &[std::ffi::c_char]) -> String {
+    let raw: Vec<u8> = bytes
+        .iter()
+        .map(|byte| byte.to_ne_bytes()[0])
+        .take_while(|byte| *byte != 0)
+        .collect();
+    String::from_utf8_lossy(&raw).into_owned()
+}
 
 /// Filter a host-wide list of USB observations to `GuliKit` candidates (dropping
 /// unrelated USB hubs, keyboards, mice, etc.) and classify them through the
@@ -71,6 +96,40 @@ pub enum GuliTxtReadError {
     /// `GULI.TXT` could not be safely read or failed validation, or the volume/session changed.
     #[error("GULI.TXT read failed: {0}")]
     CorruptGuliTxt(String),
+}
+
+impl GuliTxtReadError {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+    pub(crate) fn from_classified(kind: GuliTxtErrorKind, error: String) -> Self {
+        match kind {
+            GuliTxtErrorKind::MissingGuliTxt => Self::MissingGuliTxt,
+            GuliTxtErrorKind::CorruptGuliTxt => Self::CorruptGuliTxt(error),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+    pub(crate) fn into_optional(result: Result<Vec<u8>, Self>) -> Result<Option<Vec<u8>>, String> {
+        match result {
+            Ok(raw) => Ok(Some(raw)),
+            Err(Self::MissingGuliTxt) => Ok(None),
+            Err(Self::CorruptGuliTxt(error)) => Err(error),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+pub(crate) fn finish_guli_txt_read<E>(
+    read_result: Result<Vec<u8>, E>,
+    check_session: impl FnOnce() -> Result<(), String>,
+    classify: impl FnOnce(E, bool) -> GuliTxtReadError,
+) -> Result<Vec<u8>, GuliTxtReadError> {
+    match read_result {
+        Ok(raw) => {
+            check_session().map_err(GuliTxtReadError::CorruptGuliTxt)?;
+            Ok(raw)
+        }
+        Err(error) => Err(classify(error, check_session().is_ok())),
+    }
 }
 
 /// Classify a `GULI.TXT` read error string from [`crate::volume::Volume::read_version`].
@@ -155,6 +214,77 @@ impl NativeCandidate {
             observed_profile: self.observed_profile,
             conflicting_model: self.conflicting_model,
         }
+    }
+}
+
+/// Build a [`NativeCandidate`] for a Switch 2 Dock (`NS35`) USB record without
+/// marking it as a mass-storage or Bluetooth update target.
+#[must_use]
+pub fn ns35_native_candidate(entry_id: u64, vendor: u16, product: u16) -> NativeCandidate {
+    NativeCandidate {
+        ancestor: entry_id,
+        generation: entry_id,
+        main_volume_candidate: false,
+        bluetooth_transport_candidate: false,
+        observed_profile: true,
+        conflicting_model: false,
+        usb: Some(UsbIdentity { vendor, product }),
+        storage_identities: Vec::new(),
+        disks: Vec::new(),
+        mount: None,
+    }
+}
+
+/// Check whether `member` is a safe strict KK3 Main `.bin` basename.
+#[must_use]
+pub(crate) fn is_safe_main_member(member: &str) -> bool {
+    let version = member
+        .strip_prefix("NS39_KK3_MAX_V")
+        .or_else(|| member.strip_prefix("GuliKit_NS39_V"))
+        .and_then(|name| name.strip_suffix(".bin"));
+    let Some((major, minor)) = version.and_then(|version| version.split_once('.')) else {
+        return false;
+    };
+    !major.is_empty()
+        && !minor.is_empty()
+        && major.bytes().all(|byte| byte.is_ascii_digit())
+        && minor.bytes().all(|byte| byte.is_ascii_digit())
+        && member.len() <= 128
+}
+
+/// Extract a safe `.bin` firmware basename from a relative archive member path.
+///
+/// Rejects leading slashes, backslashes, empty/`.`/`..` path segments, hidden
+/// dotfiles, ASCII control characters, names longer than 128 bytes, and
+/// non-`.bin` extensions. Platform adapters layer stricter rules (such as
+/// Windows reserved DOS device names) on top of this shared check.
+#[must_use]
+pub fn safe_untested_bin_basename_common(member: &str) -> Option<&str> {
+    if member.starts_with(['/', '\\']) || member.contains('\\') {
+        return None;
+    }
+    if member
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    let base = member.rsplit('/').next()?;
+    if base.is_empty()
+        || base.len() > 128
+        || base.starts_with('.')
+        || base.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+    {
+        return None;
+    }
+    if base.len() > 4
+        && Path::new(base)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+    {
+        Some(base)
+    } else {
+        None
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,7 +377,7 @@ impl Snapshot {
             })
             .ok_or_else(|| "Selected attachment vanished".into())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
     pub(crate) fn validate_transport(
         &self,
         target: &NativeCandidate,
@@ -285,6 +415,124 @@ pub(crate) fn is_bluetooth_storage_profile(identity: &StorageIdentity) -> bool {
     identity.vendor.as_deref() == Some("Gamepad")
         && identity.product.as_deref() == Some("Updater")
         && identity.revision.as_deref() == Some("1.00")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+pub(crate) fn require_bluetooth_profile(
+    storage_identities: &[StorageIdentity],
+) -> Result<(), String> {
+    if storage_identities.iter().any(is_bluetooth_storage_profile) {
+        Ok(())
+    } else {
+        Err("Bluetooth requires the observed Gamepad/Updater/1.00 update profile. Exit the current mode normally, then enter Gear/Set+A Bluetooth mode and rediscover.".into())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) fn bluetooth_media_capability(disks: &[Disk]) -> Result<(), String> {
+    if disks.is_empty() {
+        Ok(())
+    } else {
+        Err("Bluetooth capture requires the qualified update profile without disk media. No volume will be unmounted; enter Gear/Set+A mode and rediscover.".into())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum BluetoothWriteGate {
+    #[default]
+    Unqualified,
+    FreshInfo,
+    Prepared,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+impl BluetoothWriteGate {
+    pub(crate) fn observe_f1(&mut self, raw: &[u8]) -> Result<(), String> {
+        self.begin_f1();
+        let known_signatures = [
+            gulikit_core::version::BT_SIGNATURE,
+            gulikit_core::version::BT_SIGNATURE_NS37,
+            gulikit_core::version::BT_SIGNATURE_NS09T,
+        ];
+        if !known_signatures.iter().any(|signature| {
+            gulikit_core::version::BluetoothVersion::parse_with_signature(raw, signature).is_ok()
+        }) {
+            gulikit_core::version::bluetooth_info(raw)
+                .map_err(|error| format!("{error}; raw={raw:02x?}"))?;
+        }
+        *self = Self::FreshInfo;
+        Ok(())
+    }
+
+    pub(crate) fn begin_f1(&mut self) {
+        *self = Self::Unqualified;
+    }
+
+    pub(crate) fn unprepare(&mut self) {
+        match self {
+            Self::Unqualified | Self::FreshInfo => {}
+            Self::Prepared => *self = Self::FreshInfo,
+        }
+    }
+
+    pub(crate) fn is_prepared(self) -> bool {
+        self == Self::Prepared
+    }
+
+    pub(crate) fn prepare(&mut self, lun: Option<u8>, failed: bool) -> Result<(), String> {
+        self.unprepare();
+        if *self != Self::FreshInfo || lun != Some(0) || failed {
+            return Err(
+                "Bluetooth writing requires a fresh valid F1 in this qualified LUN0 session".into(),
+            );
+        }
+        *self = Self::Prepared;
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+pub(crate) fn reopen_ns35_after_restart<C, P>(
+    timeout: Duration,
+    mut discover: impl FnMut() -> Result<Vec<C>, String>,
+    mut open: impl FnMut(&C) -> Result<P, String>,
+) -> Result<P, gulikit_core::ns35::Ns35IoError> {
+    use gulikit_core::ns35::{Ns35IoError, Ns35IoErrorKind};
+    let deadline = Instant::now() + timeout;
+    loop {
+        let last_error = match discover() {
+            Ok(candidates) => match candidates.as_slice() {
+                [candidate] => match open(candidate) {
+                    Ok(port) => return Ok(port),
+                    Err(error) => Some(error),
+                },
+                [] => None,
+                many => {
+                    return Err(Ns35IoError::new(
+                        Ns35IoErrorKind::Other,
+                        0,
+                        format!(
+                            "Found {} NS35 USB candidates after restart; keep only one Switch 2 Dock connected",
+                            many.len()
+                        ),
+                    ));
+                }
+            },
+            Err(error) => Some(error),
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Ns35IoError::new(
+                Ns35IoErrorKind::Disconnected,
+                0,
+                last_error.unwrap_or_else(|| {
+                    "No NS35 device (343C:0000 or 1F29:0000) reappeared after restart".to_owned()
+                }),
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
 }
 
 pub(crate) fn is_guli_disk_storage_profile(identity: &StorageIdentity) -> bool {
@@ -659,5 +907,113 @@ mod tests {
             .auto_detect(),
             AutoDetectSnapshot::Ambiguous
         );
+    }
+
+    #[test]
+    fn bluetooth_write_gate_requires_fresh_valid_f1_for_all_known_signatures() {
+        let mut gate = BluetoothWriteGate::default();
+        assert!(gate.prepare(Some(0), false).is_err());
+        for signature in [
+            gulikit_core::version::BT_SIGNATURE,
+            gulikit_core::version::BT_SIGNATURE_NS37,
+            gulikit_core::version::BT_SIGNATURE_NS09T,
+        ] {
+            let mut raw = signature.to_vec();
+            raw.extend_from_slice(&[0x43, 1, 0, 0]);
+            gate.observe_f1(&raw).unwrap();
+            assert!(gate.prepare(Some(1), false).is_err());
+            assert!(gate.prepare(None, false).is_err());
+            assert!(gate.prepare(Some(0), true).is_err());
+            gate.prepare(Some(0), false).unwrap();
+            assert!(gate.is_prepared());
+            gate.unprepare();
+            assert!(!gate.is_prepared());
+            gate.prepare(Some(0), false).unwrap();
+            gate.begin_f1();
+            assert!(!gate.is_prepared());
+            assert!(gate.prepare(Some(0), false).is_err());
+            gate.observe_f1(&raw).unwrap();
+            gate.prepare(Some(0), false).unwrap();
+            raw[0] = 0;
+            assert!(gate.observe_f1(&raw).is_err());
+            assert!(!gate.is_prepared());
+            assert!(gate.prepare(Some(0), false).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_ns35_candidate_timeout_c_error_and_bin_basename_helpers() {
+        let candidate = ns35_native_candidate(42, 0x343c, 0x0000);
+        assert_eq!(candidate.ancestor, 42);
+        assert_eq!(candidate.generation, 42);
+        assert!(!candidate.main_volume_candidate);
+        assert!(!candidate.bluetooth_transport_candidate);
+        assert_eq!(
+            candidate.usb,
+            Some(UsbIdentity {
+                vendor: 0x343c,
+                product: 0x0000,
+            })
+        );
+        assert_eq!(candidate.disks, [] as [Disk; 0]);
+        assert!(candidate.mount.is_none());
+
+        assert_eq!(timeout_to_ms(Duration::ZERO), 1);
+        assert_eq!(timeout_to_ms(Duration::from_secs(5)), 5_000);
+        assert_eq!(timeout_to_ms(Duration::MAX), u32::MAX);
+
+        let err_buf = b"ok\0x\0".map(|byte| std::ffi::c_char::from_ne_bytes([byte]));
+        assert_eq!(c_error_string(&err_buf), "ok");
+
+        assert!(is_safe_main_member("NS39_KK3_MAX_V5.9.bin"));
+        assert!(is_safe_main_member("GuliKit_NS39_V3.1.bin"));
+        assert!(!is_safe_main_member("../NS39_KK3_MAX_V5.9.bin"));
+        assert!(!is_safe_main_member("GULI.TXT"));
+
+        assert_eq!(
+            safe_untested_bin_basename_common("nested/PC05_V2.0.BIN"),
+            Some("PC05_V2.0.BIN")
+        );
+        let too_long = format!("{}.bin", "a".repeat(125));
+        assert_eq!(safe_untested_bin_basename_common(&too_long), None);
+        for bad in [
+            "", ".bin", "../a.bin", "/a.bin", "a\\b.bin", "./a.bin", "a.txt",
+        ] {
+            assert_eq!(safe_untested_bin_basename_common(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn reopen_ns35_after_restart_retries_and_rejects_multiple_candidates() {
+        use gulikit_core::ns35::Ns35IoErrorKind;
+        let mut polls = 0_u8;
+        let reopened = reopen_ns35_after_restart(
+            Duration::from_millis(500),
+            || {
+                polls += 1;
+                if polls == 1 {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![7_u32])
+                }
+            },
+            |id| Ok(*id * 2),
+        )
+        .unwrap();
+        assert_eq!(reopened, 14);
+        assert_eq!(polls, 2);
+
+        let ambiguous = reopen_ns35_after_restart(
+            Duration::from_millis(10),
+            || Ok(vec![1_u32, 2_u32]),
+            |id| Ok(*id),
+        )
+        .unwrap_err();
+        assert_eq!(ambiguous.kind, Ns35IoErrorKind::Other);
+
+        let timed_out =
+            reopen_ns35_after_restart(Duration::ZERO, || Ok(Vec::<u32>::new()), |id| Ok(*id))
+                .unwrap_err();
+        assert_eq!(timed_out.kind, Ns35IoErrorKind::Disconnected);
     }
 }

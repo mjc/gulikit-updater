@@ -14,13 +14,16 @@ pub use crate::linux_sysfs::{
 };
 use crate::{
     acquisition::AcquisitionError,
-    discovery::{classify_guli_txt_error, is_bluetooth_storage_profile},
+    discovery::{
+        BluetoothWriteGate, bluetooth_media_capability, classify_guli_txt_error,
+        finish_guli_txt_read, reopen_ns35_after_restart, require_bluetooth_profile,
+    },
     linux_sysfs::{
         SG_DEFAULT_TIMEOUT_MS, SG_DXFER_FROM_DEV, SG_DXFER_TO_DEV, SG_IO, SG_SENSE_BUFFER_LEN,
         SgIoRequest, USBDEVFS_CONTROL, UsbDevFsCtrlTransfer, classify_linux_usb_errno,
         evaluate_sg_io_result, find_scsi_generic_node, format_linux_usb_errno, observe_completion,
-        permission_guidance, scsi_generic_missing_guidance, timeout_to_ms,
-        validate_linux_block_name, validate_transport_snapshot,
+        permission_guidance, scsi_generic_missing_guidance, validate_linux_block_name,
+        validate_transport_snapshot,
     },
     volume::Volume,
 };
@@ -31,10 +34,7 @@ use gulikit_core::{
     update::{
         BluetoothPort, CompletionObservation, DestinationCreationError, MainPort, SubmissionError,
     },
-    version::{
-        BT_SIGNATURE, BT_SIGNATURE_NS09T, BT_SIGNATURE_NS37, BluetoothVersion, MainVersion,
-        bluetooth_info,
-    },
+    version::MainVersion,
 };
 use nix::{
     errno::Errno,
@@ -197,14 +197,7 @@ impl Session {
             return Err("Session selected a different component".into());
         }
         self.check()?;
-        if !self
-            .target
-            .storage_identities
-            .iter()
-            .any(is_bluetooth_storage_profile)
-        {
-            return Err("Bluetooth requires the observed Gamepad/Updater/1.00 update profile. Exit the current mode normally, then enter Gear/Set+A Bluetooth mode and rediscover.".into());
-        }
+        require_bluetooth_profile(&self.target.storage_identities)?;
         bluetooth_media_capability(&self.target.disks)?;
         let sg_path = find_scsi_generic_node(self.target.ancestor)?
             .ok_or_else(|| scsi_generic_missing_guidance().to_owned())?;
@@ -265,14 +258,6 @@ fn record_exclusions(disks: &[Disk]) -> Result<Vec<u64>, String> {
         .iter()
         .map(|disk| block_device_rdev(&disk.bsd))
         .collect()
-}
-
-fn bluetooth_media_capability(disks: &[Disk]) -> Result<(), String> {
-    if disks.is_empty() {
-        Ok(())
-    } else {
-        Err("Bluetooth capture requires the qualified update profile without disk media. No volume will be unmounted; enter Gear/Set+A mode and rediscover.".into())
-    }
 }
 
 fn open_sg_device(path: &Path) -> Result<File, String> {
@@ -342,22 +327,17 @@ impl MainSession {
         self.session
             .check()
             .map_err(GuliTxtReadError::CorruptGuliTxt)?;
-        match self.volume.read_version() {
-            Ok(raw) => {
-                self.check_session()
-                    .map_err(GuliTxtReadError::CorruptGuliTxt)?;
-                Ok(raw)
-            }
-            Err(error) => {
-                let root_intact = self.check_session().is_ok();
-                match classify_guli_txt_error(&error, root_intact) {
-                    GuliTxtErrorKind::MissingGuliTxt => Err(GuliTxtReadError::MissingGuliTxt),
-                    GuliTxtErrorKind::CorruptGuliTxt => {
-                        Err(GuliTxtReadError::CorruptGuliTxt(error))
-                    }
-                }
-            }
-        }
+        let result = self.volume.read_version();
+        finish_guli_txt_read(
+            result,
+            || self.check_session(),
+            |error, root_intact| {
+                GuliTxtReadError::from_classified(
+                    classify_guli_txt_error(&error, root_intact),
+                    error,
+                )
+            },
+        )
     }
 }
 
@@ -382,11 +362,7 @@ impl MainPort for MainSession {
     }
 
     fn read_optional_version(&mut self) -> Result<Option<Vec<u8>>, String> {
-        match self.read_version_classified() {
-            Ok(raw) => Ok(Some(raw)),
-            Err(GuliTxtReadError::MissingGuliTxt) => Ok(None),
-            Err(GuliTxtReadError::CorruptGuliTxt(error)) => Err(error),
-        }
+        GuliTxtReadError::into_optional(self.read_version_classified())
     }
 
     fn check_session(&mut self) -> Result<(), String> {
@@ -447,55 +423,6 @@ impl MainPort for MainSession {
 
     fn finish(&mut self) -> Result<(), String> {
         self.volume.close()
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum BluetoothWriteGate {
-    #[default]
-    Unqualified,
-    FreshInfo,
-    Prepared,
-}
-
-impl BluetoothWriteGate {
-    fn observe_f1(&mut self, raw: &[u8]) -> Result<(), String> {
-        self.begin_f1();
-        let known_signatures = [BT_SIGNATURE, BT_SIGNATURE_NS37, BT_SIGNATURE_NS09T];
-        if !known_signatures
-            .iter()
-            .any(|signature| BluetoothVersion::parse_with_signature(raw, signature).is_ok())
-        {
-            bluetooth_info(raw).map_err(|error| format!("{error}; raw={raw:02x?}"))?;
-        }
-        *self = Self::FreshInfo;
-        Ok(())
-    }
-
-    fn begin_f1(&mut self) {
-        *self = Self::Unqualified;
-    }
-
-    fn unprepare(&mut self) {
-        match self {
-            Self::Unqualified | Self::FreshInfo => {}
-            Self::Prepared => *self = Self::FreshInfo,
-        }
-    }
-
-    fn is_prepared(self) -> bool {
-        self == Self::Prepared
-    }
-
-    fn prepare(&mut self, lun: Option<u8>, failed: bool) -> Result<(), String> {
-        self.unprepare();
-        if *self != Self::FreshInfo || lun != Some(0) || failed {
-            return Err(
-                "Bluetooth writing requires a fresh valid F1 in this qualified LUN0 session".into(),
-            );
-        }
-        *self = Self::Prepared;
-        Ok(())
     }
 }
 
@@ -1030,43 +957,7 @@ impl Ns35Port for LinuxNs35Port {
 
     fn reopen_after_restart(&mut self, timeout: Duration) -> Result<(), Ns35IoError> {
         self.close();
-        let deadline = Instant::now() + timeout;
-        loop {
-            let last_error = match discover_ns35() {
-                Ok(candidates) => match candidates.as_slice() {
-                    [candidate] => match Self::open(candidate) {
-                        Ok(port) => {
-                            *self = port;
-                            return Ok(());
-                        }
-                        Err(error) => Some(error),
-                    },
-                    [] => None,
-                    many => {
-                        return Err(Ns35IoError::new(
-                            Ns35IoErrorKind::Other,
-                            0,
-                            format!(
-                                "Found {} NS35 USB candidates after restart; keep only one Switch 2 Dock connected",
-                                many.len()
-                            ),
-                        ));
-                    }
-                },
-                Err(error) => Some(error),
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(Ns35IoError::new(
-                    Ns35IoErrorKind::Disconnected,
-                    0,
-                    last_error.unwrap_or_else(|| {
-                        "No NS35 device (343C:0000 or 1F29:0000) reappeared after restart"
-                            .to_owned()
-                    }),
-                ));
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(100)));
-        }
+        *self = reopen_ns35_after_restart(timeout, discover_ns35, Self::open)?;
+        Ok(())
     }
 }

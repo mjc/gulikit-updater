@@ -7,9 +7,11 @@
 //! contract used by the NS39 Bluetooth update mode (`8087:1024`).
 
 use crate::discovery::{
-    Disk, GuliTxtErrorKind, NativeCandidate, Snapshot, StorageIdentity, UsbIdentity, fnv1a_64,
+    Disk, GuliTxtErrorKind, NativeCandidate, Snapshot, StorageIdentity, USB_CLASS_MASS_STORAGE,
+    USB_PROTOCOL_BULK_ONLY_TRANSPORT, USB_SUBCLASS_SCSI_TRANSPARENT, UsbIdentity, fnv1a_64,
     has_conflicting_model, is_bluetooth_storage_profile, is_guli_disk_storage_profile,
-    is_gulikit_update_volume_label,
+    is_gulikit_update_volume_label, is_safe_main_member, ns35_native_candidate,
+    safe_untested_bin_basename_common,
 };
 use gulikit_core::{
     identity::UsbDeviceObservation,
@@ -23,10 +25,6 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
-
-const USB_CLASS_MASS_STORAGE: u8 = 0x08;
-const USB_SUBCLASS_SCSI_TRANSPARENT: u8 = 0x06;
-const USB_PROTOCOL_BULK_ONLY_TRANSPORT: u8 = 0x50;
 
 /// Default per-command SCSI pass-through timeout in seconds.
 pub const DEFAULT_SCSI_TIMEOUT_SECS: u32 = 5;
@@ -747,21 +745,9 @@ impl WindowsNs35Candidate {
     /// receipt compatibility without marking it as mass-storage or Bluetooth.
     #[must_use]
     pub fn to_native_candidate(&self) -> NativeCandidate {
-        NativeCandidate {
-            ancestor: self.ancestor_id(),
-            generation: self.generation_id(),
-            main_volume_candidate: false,
-            bluetooth_transport_candidate: false,
-            observed_profile: true,
-            conflicting_model: false,
-            usb: Some(UsbIdentity {
-                vendor: self.vendor,
-                product: self.product,
-            }),
-            storage_identities: Vec::new(),
-            disks: Vec::new(),
-            mount: None,
-        }
+        let mut candidate = ns35_native_candidate(self.ancestor_id(), self.vendor, self.product);
+        candidate.generation = self.generation_id();
+        candidate
     }
 }
 
@@ -961,18 +947,7 @@ pub fn classify_win32_guli_txt_error(
 /// Check whether `member` is a safe strict KK3 Main `.bin` basename on Windows.
 #[must_use]
 pub fn safe_windows_main_member(member: &str) -> bool {
-    let version = member
-        .strip_prefix("NS39_KK3_MAX_V")
-        .or_else(|| member.strip_prefix("GuliKit_NS39_V"))
-        .and_then(|name| name.strip_suffix(".bin"));
-    let Some((major, minor)) = version.and_then(|version| version.split_once('.')) else {
-        return false;
-    };
-    !major.is_empty()
-        && !minor.is_empty()
-        && major.bytes().all(|byte| byte.is_ascii_digit())
-        && minor.bytes().all(|byte| byte.is_ascii_digit())
-        && member.len() <= 128
+    is_safe_main_member(member)
 }
 
 /// Extract a safe Windows `.bin` basename for an untested mass-storage update.
@@ -983,39 +958,15 @@ pub fn safe_windows_main_member(member: &str) -> bool {
 /// `LPT1`-`9`), and non-`.bin` extensions.
 #[must_use]
 pub fn safe_windows_untested_bin_basename(member: &str) -> Option<&str> {
-    if member.starts_with(['/', '\\']) || member.contains('\\') {
-        return None;
-    }
-    if member
-        .split('/')
-        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-    {
-        return None;
-    }
-    let base = member.rsplit('/').next()?;
-    if base.is_empty()
-        || base.len() > 128
-        || base.starts_with('.')
-        || base.ends_with(['.', ' '])
-        || base
-            .bytes()
-            .any(|byte| byte < 0x20 || byte == 0x7f || b"<>:\"/\\|?*".contains(&byte))
-    {
+    let base = safe_untested_bin_basename_common(member)?;
+    if base.ends_with(['.', ' ']) || base.bytes().any(|byte| b"<>:\"/\\|?*".contains(&byte)) {
         return None;
     }
     let stem = base.split('.').next().unwrap_or(base);
     if is_windows_reserved_device_name(stem) {
         return None;
     }
-    if base.len() > 4
-        && Path::new(base)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
-    {
-        Some(base)
-    } else {
-        None
-    }
+    Some(base)
 }
 
 fn is_windows_reserved_device_name(stem: &str) -> bool {
